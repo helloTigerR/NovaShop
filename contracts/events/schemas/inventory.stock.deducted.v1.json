@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://novashop.example.com/schemas/events/inventory.stock.deducted.v1.json",
+  "title": "novashop.inventory.stock.deducted.v1",
+  "description": "库存扣减事件（支付成功后）。消费方：analytics、notification（可选）。",
+  "type": "object",
+  "allOf": [
+    { "$ref": "./envelope.json" },
+    {
+      "type": "object",
+      "properties": {
+        "type": { "const": "novashop.inventory.stock.deducted.v1" },
+        "source": { "const": "novashop.inventory" },
+        "data": {
+          "type": "object",
+          "required": ["reservationId", "orderId", "items"],
+          "properties": {
+            "reservationId": { "type": "string" },
+            "orderId": { "type": "string" },
+            "tenantId": { "type": "string" },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["skuId", "quantity"],
+                "properties": {
+                  "skuId": { "type": "string" },
+                  "quantity": { "type": "integer", "minimum": 1 }
+                },
+                "additionalProperties": false
+              }
+            },
+            "deductedAt": { "type": "string", "format": "date-time" }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

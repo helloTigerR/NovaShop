@@ -1,0 +1,44 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://novashop.example.com/schemas/events/order.order.created.v1.json",
+  "title": "novashop.order.order.created.v1",
+  "description": "订单创建事件。order 服务在本地事务提交后通过 Outbox 投递。消费方：payment（创建支付单）、notification、analytics。",
+  "type": "object",
+  "allOf": [
+    { "$ref": "./envelope.json" },
+    {
+      "type": "object",
+      "properties": {
+        "type": { "const": "novashop.order.order.created.v1" },
+        "source": { "const": "novashop.order" },
+        "data": {
+          "type": "object",
+          "required": ["orderId", "userId", "payableAmount", "currency", "items", "expireAt"],
+          "properties": {
+            "orderId": { "type": "string", "example": "1839201938472910336" },
+            "userId": { "type": "string", "example": "1839201938472910001" },
+            "tenantId": { "type": "string", "example": "t-1001" },
+            "totalAmount": { "type": "integer", "format": "int64", "description": "分", "example": 19900 },
+            "payableAmount": { "type": "integer", "format": "int64", "description": "分", "example": 19900 },
+            "currency": { "type": "string", "enum": ["CNY", "USD"], "example": "CNY" },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["skuId", "quantity", "unitPriceAmount"],
+                "properties": {
+                  "skuId": { "type": "string" },
+                  "quantity": { "type": "integer", "minimum": 1 },
+                  "unitPriceAmount": { "type": "integer", "format": "int64" }
+                },
+                "additionalProperties": false
+              }
+            },
+            "expireAt": { "type": "string", "format": "date-time" }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,158 @@
+openapi: 3.1.0
+info:
+  title: NovaShop Search Service API
+  version: 1.0.0
+  description: |
+    商品关键词检索、筛选、排序。索引由 catalog 的 product.changed 事件经 CDC 同步。
+    错误码段：复用通用 COM-1xxx。
+  contact:
+    name: NovaShop Search Team
+servers:
+  - url: https://api.novashop.example.com/api/v1
+    description: 生产环境
+  - url: http://localhost:8080/api/v1
+    description: 本地开发
+tags:
+  - name: Search
+    description: 商品检索
+paths:
+  /search:
+    get:
+      tags: [Search]
+      summary: 商品搜索
+      description: |
+        S2 检索路径。OpenSearch timeout 250ms，不重试（可降级）。
+        深分页 from+size ≤ 10000，超出用 searchAfter。
+        降级链路：类目缓存 → 热门商品 → 空结果 + degraded=true。
+      operationId: searchProducts
+      security: []
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema: { type: string, maxLength: 64 }
+          description: 关键词，支持分词。
+          example: "耳机"
+        - name: categoryId
+          in: query
+          required: false
+          schema: { type: string }
+          description: 类目过滤。
+          example: "20001"
+        - name: minPrice
+          in: query
+          required: false
+          schema: { type: integer, format: int64, minimum: 0 }
+          description: 最低价（分）。
+          example: 0
+        - name: maxPrice
+          in: query
+          required: false
+          schema: { type: integer, format: int64, minimum: 0 }
+          description: 最高价（分）。
+          example: 200000
+        - name: sort
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [relevance, price_asc, price_desc, sales_desc, newest]
+            default: relevance
+          description: 排序方式。
+          example: "price_asc"
+        - name: from
+          in: query
+          required: false
+          schema: { type: integer, minimum: 0, default: 0 }
+          description: 偏移量，from+size ≤ 10000。
+          example: 0
+        - name: size
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 20 }
+          example: 20
+        - name: searchAfter
+          in: query
+          required: false
+          schema: { type: string }
+          description: 深分页游标，替代 from。
+      responses:
+        "200":
+          description: 搜索结果（含降级标记）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/ListResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/SearchHit" }
+                      aggregations:
+                        type: object
+                        description: 聚合结果（类目、价格区间等）。
+                        additionalProperties: true
+                      degraded:
+                        type: boolean
+                        description: 是否降级返回（OpenSearch 超时/异常）。
+                        example: false
+                      searchAfter:
+                        type: string
+                        description: 下一页游标。
+              example:
+                data:
+                  - productId: "10001"
+                    title: "无线降噪耳机"
+                    categoryId: "20001"
+                    priceAmount: 9950
+                    coverUrl: "https://cdn.novashop.example.com/p/10001.jpg"
+                    salesCount: 1234
+                    highlight:
+                      title: ["无线<em>降噪</em>耳机"]
+                page: 1
+                size: 20
+                total: 135
+                degraded: false
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+        "400": { $ref: "./_common.yaml#/components/responses/BadRequest" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+        "503": { $ref: "./_common.yaml#/components/responses/ServiceUnavailable" }
+
+components:
+  schemas:
+    SearchHit:
+      type: object
+      required: [productId, title, priceAmount]
+      properties:
+        productId:
+          type: string
+          example: "10001"
+        title:
+          type: string
+          example: "无线降噪耳机"
+        categoryId:
+          type: string
+          example: "20001"
+        categoryName:
+          type: string
+          example: "耳机"
+        priceAmount:
+          type: integer
+          format: int64
+          example: 9950
+        coverUrl:
+          type: string
+          format: uri
+        salesCount:
+          type: integer
+          example: 1234
+        highlight:
+          type: object
+          description: 关键词高亮片段。
+          additionalProperties:
+            type: array
+            items: { type: string }
+          example:
+            title: ["无线<em>降噪</em>耳机"]
+      additionalProperties: false

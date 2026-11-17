@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://novashop.example.com/schemas/events/order.order.paid.v1.json",
+  "title": "novashop.order.order.paid.v1",
+  "description": "订单支付完成事件。order 消费 payment.succeeded 并扣减库存后发布。消费方：notification（发货通知）、analytics。",
+  "type": "object",
+  "allOf": [
+    { "$ref": "./envelope.json" },
+    {
+      "type": "object",
+      "properties": {
+        "type": { "const": "novashop.order.order.paid.v1" },
+        "source": { "const": "novashop.order" },
+        "data": {
+          "type": "object",
+          "required": ["orderId", "userId", "paymentId", "payableAmount", "currency", "paidAt"],
+          "properties": {
+            "orderId": { "type": "string" },
+            "userId": { "type": "string" },
+            "tenantId": { "type": "string" },
+            "paymentId": { "type": "string" },
+            "payableAmount": { "type": "integer", "format": "int64", "description": "分" },
+            "currency": { "type": "string", "enum": ["CNY", "USD"] },
+            "paidAt": { "type": "string", "format": "date-time" }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,122 @@
+// Catalog Service - 商品/类目查询与价格快照。
+// order 下单时通过本服务批量取价格快照（只读）。
+syntax = "proto3";
+
+package novashop.catalog.v1;
+
+option java_multiple_files = true;
+option java_package = "com.novashop.catalog.v1";
+option go_package = "novashop/proto/catalog/v1;catalogv1";
+
+import "google/protobuf/timestamp.proto";
+
+service CatalogService {
+  // 批量取 SKU 价格快照（order 下单用，只读，含缓存）。
+  rpc BatchGetSkuPrice(BatchGetSkuPriceRequest) returns (BatchGetSkuPriceResponse);
+
+  // 取 SPU 详情（含 SKU 列表）。
+  rpc GetProduct(GetProductRequest) returns (GetProductResponse);
+
+  // 批量取 SPU 摘要（BFF 首页/列表用）。
+  rpc BatchGetProductSummary(BatchGetProductSummaryRequest) returns (BatchGetProductSummaryResponse);
+
+  // 取类目树。
+  rpc ListCategories(ListCategoriesRequest) returns (ListCategoriesResponse);
+}
+
+// ---------------------------------------------------------------------------
+// BatchGetSkuPrice
+// ---------------------------------------------------------------------------
+message BatchGetSkuPriceRequest {
+  repeated string sku_ids = 1;
+}
+
+message SkuPriceView {
+  string sku_id = 1;
+  string product_id = 2;
+  int64 price_amount = 3;   // 分
+  string currency = 4;
+  ProductStatus status = 5;
+  int64 version = 6;        // 商品版本号，用于价格漂移校验
+}
+
+message BatchGetSkuPriceResponse {
+  repeated SkuPriceView skus = 1;
+}
+
+// ---------------------------------------------------------------------------
+// GetProduct
+// ---------------------------------------------------------------------------
+message GetProductRequest {
+  string product_id = 1;
+}
+
+message SkuView {
+  string sku_id = 1;
+  map<string, string> attributes = 2;
+  int64 price_amount = 3;
+  ProductStatus status = 4;
+}
+
+message ProductView {
+  string product_id = 1;
+  string title = 2;
+  string category_id = 3;
+  ProductStatus status = 4;
+  string description = 5;
+  repeated string cover_urls = 6;
+  int64 min_price_amount = 7;
+  repeated SkuView skus = 8;
+  int64 version = 9;
+  google.protobuf.Timestamp created_at = 10;
+  google.protobuf.Timestamp updated_at = 11;
+}
+
+message GetProductResponse {
+  ProductView product = 1;
+}
+
+// ---------------------------------------------------------------------------
+// BatchGetProductSummary
+// ---------------------------------------------------------------------------
+message BatchGetProductSummaryRequest {
+  repeated string product_ids = 1;
+}
+
+message ProductSummaryView {
+  string product_id = 1;
+  string title = 2;
+  string category_id = 3;
+  ProductStatus status = 4;
+  int64 min_price_amount = 5;
+  string cover_url = 6;
+  int64 sales_count = 7;
+}
+
+message BatchGetProductSummaryResponse {
+  repeated ProductSummaryView products = 1;
+}
+
+// ---------------------------------------------------------------------------
+// ListCategories
+// ---------------------------------------------------------------------------
+message ListCategoriesRequest {}
+
+message CategoryNode {
+  string category_id = 1;
+  string name = 2;
+  int32 sort = 3;
+  repeated CategoryNode children = 4;
+}
+
+message ListCategoriesResponse {
+  repeated CategoryNode categories = 1;
+}
+
+enum ProductStatus {
+  PRODUCT_STATUS_UNSPECIFIED = 0;
+  PRODUCT_STATUS_DRAFT = 1;
+  PRODUCT_STATUS_ON_SALE = 2;
+  PRODUCT_STATUS_OFF_SALE = 3;
+  PRODUCT_STATUS_DELETED = 4;
+}

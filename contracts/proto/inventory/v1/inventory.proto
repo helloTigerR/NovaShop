@@ -1,0 +1,113 @@
+// Inventory Service - 库存预占/释放/扣减。
+// 仅内部 gRPC，不对外暴露 REST。
+// 约定见 docs/05-业务服务与API契约规范.md §4。
+syntax = "proto3";
+
+package novashop.inventory.v1;
+
+option java_multiple_files = true;
+option java_package = "com.novashop.inventory.v1";
+option go_package = "novashop/proto/inventory/v1;inventoryv1";
+
+import "google/protobuf/timestamp.proto";
+
+service InventoryService {
+  // 预占库存。幂等键 order_id；重复调用返回同一 reservation_id。
+  rpc ReserveStock(ReserveStockRequest) returns (ReserveStockResponse);
+
+  // 释放预占（订单关闭/取消时调用）。幂等。
+  rpc ReleaseStock(ReleaseStockRequest) returns (ReleaseStockResponse);
+
+  // 扣减库存（支付成功后调用）。幂等。
+  rpc DeductStock(DeductStockRequest) returns (DeductStockResponse);
+
+  // 查询可售库存（BFF/cart 展示用）。
+  rpc GetAvailableStock(GetAvailableStockRequest) returns (GetAvailableStockResponse);
+
+  // 查询预占记录详情。
+  rpc GetReservation(GetReservationRequest) returns (GetReservationResponse);
+}
+
+// ---------------------------------------------------------------------------
+// ReserveStock
+// ---------------------------------------------------------------------------
+message ReserveStockRequest {
+  string order_id = 1;           // 幂等键之一
+  repeated StockItem items = 2;
+  string idempotency_key = 3;    // ULID，与 order_id 联合去重
+  int64 expire_seconds = 4;      // 预占有效期，默认 1800（30 分钟）
+}
+
+message StockItem {
+  string sku_id = 1;
+  int32 quantity = 2;
+}
+
+message ReserveStockResponse {
+  string reservation_id = 1;
+  google.protobuf.Timestamp expire_at = 2;
+}
+
+// ---------------------------------------------------------------------------
+// ReleaseStock
+// ---------------------------------------------------------------------------
+message ReleaseStockRequest {
+  string reservation_id = 1;     // 二选一
+  string order_id = 2;           // 二选一
+  string reason = 3;             // CLOSE / CANCEL / TIMEOUT
+}
+
+message ReleaseStockResponse {
+  bool released = 1;
+}
+
+// ---------------------------------------------------------------------------
+// DeductStock
+// ---------------------------------------------------------------------------
+message DeductStockRequest {
+  string reservation_id = 1;
+  string order_id = 2;
+}
+
+message DeductStockResponse {
+  bool deducted = 1;
+}
+
+// ---------------------------------------------------------------------------
+// GetAvailableStock
+// ---------------------------------------------------------------------------
+message GetAvailableStockRequest {
+  repeated string sku_ids = 1;
+}
+
+message GetAvailableStockResponse {
+  map<string, int64> available = 1; // sku_id -> available quantity
+}
+
+// ---------------------------------------------------------------------------
+// GetReservation
+// ---------------------------------------------------------------------------
+message GetReservationRequest {
+  string reservation_id = 1;
+}
+
+message ReservationView {
+  string reservation_id = 1;
+  string order_id = 2;
+  repeated StockItem items = 3;
+  ReservationStatus status = 4;
+  google.protobuf.Timestamp expire_at = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+message GetReservationResponse {
+  ReservationView reservation = 1;
+}
+
+enum ReservationStatus {
+  RESERVATION_STATUS_UNSPECIFIED = 0;
+  RESERVATION_STATUS_RESERVED = 1;
+  RESERVATION_STATUS_RELEASED = 2;
+  RESERVATION_STATUS_DEDUCTED = 3;
+  RESERVATION_STATUS_EXPIRED = 4;
+}

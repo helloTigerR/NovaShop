@@ -1,0 +1,287 @@
+openapi: 3.1.0
+info:
+  title: NovaShop Cart Service API
+  version: 1.0.0
+  description: |
+    购物车增删改查、选中。Redis 为主存储（Hash + ZSet），每小时异步落库备份。
+    错误码段：CRT-7000 ~ CRT-7999。
+  contact:
+    name: NovaShop Cart Team
+servers:
+  - url: https://api.novashop.example.com/api/v1
+    description: 生产环境
+  - url: http://localhost:8080/api/v1
+    description: 本地开发
+tags:
+  - name: Cart
+    description: 购物车
+paths:
+  /cart/items:
+    get:
+      tags: [Cart]
+      summary: 查询购物车
+      description: 返回当前用户购物车全部条目，按最近添加时间倒序。
+      operationId: getCart
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/CartView" }
+              example:
+                data:
+                  items:
+                    - skuId: "10001-1"
+                      productId: "10001"
+                      skuName: "无线降噪耳机 黑色"
+                      quantity: 2
+                      selected: true
+                      unitPriceAmount: 9950
+                      addedAt: "2026-11-17T08:00:00.000Z"
+                  totalSelectedAmount: 19900
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+    put:
+      tags: [Cart]
+      summary: 添加/更新购物车条目
+      description: skuId 已存在则累加数量，否则新增。单用户购物车上限 200 条。
+      operationId: upsertCartItem
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "./_common.yaml#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CartItemUpsertRequest" }
+            example:
+              skuId: "10001-1"
+              quantity: 2
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/CartView" }
+        "400": { $ref: "./_common.yaml#/components/responses/BadRequest" }
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "409":
+          description: 购物车条目超上限
+          content:
+            application/json:
+              schema: { $ref: "./_common.yaml#/components/schemas/ErrorResponse" }
+              example:
+                code: "CRT-7001"
+                message: "购物车条目超上限（200）"
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+                timestamp: "2026-11-17T08:30:00.000Z"
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+    delete:
+      tags: [Cart]
+      summary: 清空购物车
+      operationId: clearCart
+      security:
+        - bearerAuth: []
+      responses:
+        "204":
+          description: 清空成功
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+  /cart/items/{skuId}:
+    patch:
+      tags: [Cart]
+      summary: 更新单条目数量或选中状态
+      operationId: updateCartItem
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: skuId
+          in: path
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                quantity:
+                  type: integer
+                  minimum: 1
+                  maximum: 999
+                  description: 数量；不传则不修改。
+                selected:
+                  type: boolean
+                  description: 选中状态；不传则不修改。
+              additionalProperties: false
+            example:
+              quantity: 3
+              selected: false
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/CartView" }
+        "400": { $ref: "./_common.yaml#/components/responses/BadRequest" }
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "404":
+          description: 条目不存在
+          content:
+            application/json:
+              schema: { $ref: "./_common.yaml#/components/schemas/ErrorResponse" }
+              example:
+                code: "CRT-7002"
+                message: "购物车条目不存在"
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+                timestamp: "2026-11-17T08:30:00.000Z"
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+    delete:
+      tags: [Cart]
+      summary: 删除单条目
+      operationId: deleteCartItem
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: skuId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204":
+          description: 删除成功
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+  /cart/items/select:
+    post:
+      tags: [Cart]
+      summary: 批量选中/取消选中
+      operationId: batchSelectCartItems
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [selected]
+              properties:
+                skuIds:
+                  type: array
+                  items: { type: string }
+                  description: 指定 SKU；为空表示全选/全不选。
+                selected:
+                  type: boolean
+              additionalProperties: false
+            example:
+              skuIds: ["10001-1", "10002-1"]
+              selected: true
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/CartView" }
+        "400": { $ref: "./_common.yaml#/components/responses/BadRequest" }
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      $ref: "./_common.yaml#/components/securitySchemes/bearerAuth"
+  schemas:
+    CartItem:
+      type: object
+      required: [skuId, productId, quantity, selected, unitPriceAmount]
+      properties:
+        skuId:
+          type: string
+          example: "10001-1"
+        productId:
+          type: string
+          example: "10001"
+        skuName:
+          type: string
+          example: "无线降噪耳机 黑色"
+        quantity:
+          type: integer
+          minimum: 1
+          example: 2
+        selected:
+          type: boolean
+          example: true
+        unitPriceAmount:
+          type: integer
+          format: int64
+          description: 实时价格（每次查询从 catalog 拉取，非快照）。
+          example: 9950
+        addedAt:
+          type: string
+          format: date-time
+      additionalProperties: false
+
+    CartView:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/CartItem" }
+        totalSelectedAmount:
+          type: integer
+          format: int64
+          description: 选中商品合计金额（分）。
+          example: 19900
+        totalSelectedCount:
+          type: integer
+          example: 2
+      additionalProperties: false
+
+    CartItemUpsertRequest:
+      type: object
+      required: [skuId, quantity]
+      properties:
+        skuId:
+          type: string
+          example: "10001-1"
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 999
+          example: 2
+        selected:
+          type: boolean
+          default: true
+      additionalProperties: false

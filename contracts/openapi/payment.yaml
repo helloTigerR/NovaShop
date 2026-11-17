@@ -1,0 +1,317 @@
+openapi: 3.1.0
+info:
+  title: NovaShop Payment Service API
+  version: 1.0.0
+  description: |
+    支付单查询、渠道回调、退款、对账。Mock 渠道模拟，保留回调/签名/对账结构。
+    错误码段：PAY-6000 ~ PAY-6999。
+  contact:
+    name: NovaShop Payment Team
+servers:
+  - url: https://api.novashop.example.com/api/v1
+    description: 生产环境
+  - url: http://localhost:8080/api/v1
+    description: 本地开发
+tags:
+  - name: Payments
+    description: 支付单
+  - name: Callbacks
+    description: 渠道回调
+  - name: Refunds
+    description: 退款
+paths:
+  # -----------------------------------------------------------------
+  # 支付单查询
+  # -----------------------------------------------------------------
+  /payments/{paymentId}:
+    get:
+      tags: [Payments]
+      summary: 查询支付单
+      operationId: getPayment
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: paymentId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/PaymentView" }
+              example:
+                data:
+                  paymentId: "1939201938472910001"
+                  orderId: "1839201938472910336"
+                  channel: "MOCK"
+                  channelTxnId: "MOCK-20261117-0001"
+                  amount: 19900
+                  currency: "CNY"
+                  status: "SUCCEEDED"
+                  succeededAt: "2026-11-17T08:35:00.000Z"
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "404":
+          description: 支付单不存在
+          content:
+            application/json:
+              schema: { $ref: "./_common.yaml#/components/schemas/ErrorResponse" }
+              example:
+                code: "PAY-6002"
+                message: "支付单不存在"
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+                timestamp: "2026-11-17T08:30:00.000Z"
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+  # -----------------------------------------------------------------
+  # 支付回调（外部渠道）
+  # -----------------------------------------------------------------
+  /payments/callback/{channel}:
+    post:
+      tags: [Callbacks]
+      summary: 支付渠道回调
+      description: |
+        S4 外部驱动写路径。HMAC-SHA256 验签 + 时间戳窗口 5min + nonce 去重。
+        按 channel_txn_id 唯一索引幂等；新回调事务更新支付单 + outbox，发布 payment.succeeded。
+        ACK 目标 ≤ 1s，耗时操作全部异步。网关不校验 JWT，仅 IP 白名单 + 体积限制。
+      operationId: paymentCallback
+      security:
+        - hmacAuth: []
+      parameters:
+        - name: channel
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [MOCK, ALIPAY, WECHAT]
+          description: 支付渠道。
+        - name: X-Signature
+          in: header
+          required: true
+          schema: { type: string }
+          description: HMAC-SHA256 签名。
+        - name: X-Timestamp
+          in: header
+          required: true
+          schema: { type: string }
+          description: 时间戳（秒），窗口 5 分钟。
+        - name: X-Nonce
+          in: header
+          required: true
+          schema: { type: string }
+          description: 防重放随机串，5 分钟内去重。
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ChannelCallbackRequest" }
+            example:
+              channelTxnId: "MOCK-20261117-0001"
+              paymentId: "1939201938472910001"
+              amount: 19900
+              currency: "CNY"
+              status: "SUCCESS"
+              paidAt: "2026-11-17T08:35:00.000Z"
+      responses:
+        "200":
+          description: |
+            回调已接收（幂等 ACK）。无论首次还是重复回调，处理成功均返回 200。
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, message]
+                properties:
+                  code: { type: string, example: "OK" }
+                  message: { type: string, example: "success" }
+                additionalProperties: false
+        "400":
+          description: 签名错误或参数非法
+          content:
+            application/json:
+              schema: { $ref: "./_common.yaml#/components/schemas/ErrorResponse" }
+              example:
+                code: "PAY-6003"
+                message: "签名校验失败"
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+                timestamp: "2026-11-17T08:30:00.000Z"
+        "429": { $ref: "./_common.yaml#/components/responses/TooManyRequests" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+  # -----------------------------------------------------------------
+  # 退款
+  # -----------------------------------------------------------------
+  /payments/{paymentId}/refund:
+    post:
+      tags: [Refunds]
+      summary: 发起退款
+      description: |
+        仅 SUCCEEDED 状态可退款。退款金额 ≤ 支付金额。退款走异步，
+        状态 PENDING → REFUNDED，发布 payment.refunded。
+      operationId: refundPayment
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: paymentId
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "./_common.yaml#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [amount]
+              properties:
+                amount:
+                  type: integer
+                  format: int64
+                  minimum: 1
+                  description: 退款金额（分），≤ 支付金额。
+                  example: 19900
+                reason:
+                  type: string
+                  maxLength: 256
+              additionalProperties: false
+      responses:
+        "202":
+          description: 退款申请已受理（异步处理）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        required: [refundId, status]
+                        properties:
+                          refundId: { type: string }
+                          status:
+                            type: string
+                            enum: [PENDING, REFUNDED, FAILED]
+                        additionalProperties: false
+        "400": { $ref: "./_common.yaml#/components/responses/BadRequest" }
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "404": { $ref: "./_common.yaml#/components/responses/NotFound" }
+        "409":
+          description: 支付单状态不允许退款
+          content:
+            application/json:
+              schema: { $ref: "./_common.yaml#/components/schemas/ErrorResponse" }
+              example:
+                code: "PAY-6001"
+                message: "支付单已关闭，无法退款"
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+                timestamp: "2026-11-17T08:30:00.000Z"
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+  # -----------------------------------------------------------------
+  # 对账（内部）
+  # -----------------------------------------------------------------
+  /internal/payments/reconcile:
+    post:
+      tags: [Payments]
+      summary: 触发对账任务（内部）
+      description: |
+        内部接口，Key-Auth。拉取渠道流水与本地支付单比对，差异进人工队列。
+        每 5 分钟增量、每日全量。
+      operationId: reconcilePayments
+      security:
+        - internalKeyAuth: []
+      parameters:
+        - name: type
+          in: query
+          required: true
+          schema:
+            type: string
+            enum: [INCREMENTAL, FULL]
+      responses:
+        "202":
+          description: 对账任务已提交
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      $ref: "./_common.yaml#/components/securitySchemes/bearerAuth"
+    hmacAuth:
+      $ref: "./_common.yaml#/components/securitySchemes/hmacAuth"
+    internalKeyAuth:
+      $ref: "./_common.yaml#/components/securitySchemes/internalKeyAuth"
+  schemas:
+    PaymentView:
+      type: object
+      required: [paymentId, orderId, channel, amount, currency, status]
+      properties:
+        paymentId:
+          type: string
+          example: "1939201938472910001"
+        orderId:
+          type: string
+          example: "1839201938472910336"
+        channel:
+          type: string
+          enum: [MOCK, ALIPAY, WECHAT]
+        channelTxnId:
+          type: string
+          description: 渠道交易号，唯一索引用于幂等。
+          example: "MOCK-20261117-0001"
+        amount:
+          type: integer
+          format: int64
+          example: 19900
+        currency:
+          $ref: "./_common.yaml#/components/schemas/Currency"
+        status:
+          $ref: "./_common.yaml#/components/schemas/PaymentStatus"
+        createdAt:
+          type: string
+          format: date-time
+        succeededAt:
+          type: string
+          format: date-time
+      additionalProperties: false
+
+    ChannelCallbackRequest:
+      type: object
+      description: 支付渠道回调报文（结构因渠道而异，以 MOCK 为基准）。
+      required: [channelTxnId, paymentId, amount, currency, status]
+      properties:
+        channelTxnId:
+          type: string
+          description: 渠道交易号，幂等键。
+          example: "MOCK-20261117-0001"
+        paymentId:
+          type: string
+          description: 本地支付单 ID。
+          example: "1939201938472910001"
+        amount:
+          type: integer
+          format: int64
+          example: 19900
+        currency:
+          type: string
+          example: "CNY"
+        status:
+          type: string
+          enum: [SUCCESS, FAIL]
+        paidAt:
+          type: string
+          format: date-time
+        raw:
+          type: object
+          description: 渠道原始报文，原样留存用于对账。
+          additionalProperties: true
+      additionalProperties: false

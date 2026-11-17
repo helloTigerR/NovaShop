@@ -1,0 +1,96 @@
+// Payment Service - 支付单创建与查询（内部 gRPC，供 order/BFF 调用）。
+// 支付结果通过 payment.succeeded/failed 事件回传 order。
+syntax = "proto3";
+
+package novashop.payment.v1;
+
+option java_multiple_files = true;
+option java_package = "com.novashop.payment.v1";
+option go_package = "novashop/proto/payment/v1;paymentv1";
+
+import "google/protobuf/timestamp.proto";
+
+service PaymentService {
+  // 创建支付单（order 在 STOCK_RESERVED 后调用）。
+  rpc CreatePayment(CreatePaymentRequest) returns (CreatePaymentResponse);
+
+  // 查询支付单。
+  rpc GetPayment(GetPaymentRequest) returns (GetPaymentResponse);
+
+  // 关闭支付单（订单取消/超时时调用，幂等）。
+  rpc ClosePayment(ClosePaymentRequest) returns (ClosePaymentResponse);
+}
+
+// ---------------------------------------------------------------------------
+// CreatePayment
+// ---------------------------------------------------------------------------
+message CreatePaymentRequest {
+  string order_id = 1;
+  string user_id = 2;
+  int64 amount = 3;           // 分
+  string currency = 4;        // 默认 CNY
+  PaymentChannel channel = 5;
+  string idempotency_key = 6; // ULID
+}
+
+message CreatePaymentResponse {
+  string payment_id = 1;
+  PaymentStatus status = 2;
+  google.protobuf.Timestamp expire_at = 3;
+  // 渠道支付参数（如二维码 URL、表单字段），由 BFF 透传给前端
+  map<string, string> pay_params = 4;
+}
+
+// ---------------------------------------------------------------------------
+// GetPayment
+// ---------------------------------------------------------------------------
+message GetPaymentRequest {
+  string payment_id = 1;
+}
+
+message PaymentView {
+  string payment_id = 1;
+  string order_id = 2;
+  PaymentChannel channel = 3;
+  string channel_txn_id = 4;
+  int64 amount = 5;
+  string currency = 6;
+  PaymentStatus status = 7;
+  google.protobuf.Timestamp created_at = 8;
+  google.protobuf.Timestamp succeeded_at = 9;
+}
+
+message GetPaymentResponse {
+  PaymentView payment = 1;
+}
+
+// ---------------------------------------------------------------------------
+// ClosePayment
+// ---------------------------------------------------------------------------
+message ClosePaymentRequest {
+  string payment_id = 1;
+  string reason = 2; // ORDER_CANCEL / TIMEOUT
+}
+
+message ClosePaymentResponse {
+  PaymentStatus status = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+enum PaymentChannel {
+  PAYMENT_CHANNEL_UNSPECIFIED = 0;
+  PAYMENT_CHANNEL_MOCK = 1;
+  PAYMENT_CHANNEL_ALIPAY = 2;
+  PAYMENT_CHANNEL_WECHAT = 3;
+}
+
+enum PaymentStatus {
+  PAYMENT_STATUS_UNSPECIFIED = 0;
+  PAYMENT_STATUS_PENDING = 1;
+  PAYMENT_STATUS_SUCCEEDED = 2;
+  PAYMENT_STATUS_FAILED = 3;
+  PAYMENT_STATUS_CLOSED = 4;
+  PAYMENT_STATUS_REFUNDED = 5;
+}

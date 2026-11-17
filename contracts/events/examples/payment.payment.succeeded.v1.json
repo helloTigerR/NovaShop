@@ -1,0 +1,22 @@
+{
+  "specversion": "1.0",
+  "id": "01J8Z3K6Q9WQ3M2T7V0N5B4C2A",
+  "source": "novashop.payment",
+  "type": "novashop.payment.payment.succeeded.v1",
+  "subject": "payments/1939201938472910001",
+  "time": "2026-11-17T08:35:00.000Z",
+  "datacontenttype": "application/json",
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+  "tenantid": "t-1001",
+  "data": {
+    "paymentId": "1939201938472910001",
+    "orderId": "1839201938472910336",
+    "userId": "1839201938472910001",
+    "tenantId": "t-1001",
+    "amount": 19900,
+    "currency": "CNY",
+    "channel": "MOCK",
+    "channelTxnId": "MOCK-20261117-0001",
+    "paidAt": "2026-11-17T08:35:00.000Z"
+  }
+}

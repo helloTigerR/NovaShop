@@ -1,0 +1,24 @@
+{
+  "specversion": "1.0",
+  "id": "01J8Z3K6Q9WQ3M2T7V0N5B4C2B",
+  "source": "novashop.catalog",
+  "type": "novashop.catalog.product.changed.v1",
+  "subject": "products/10001",
+  "time": "2026-11-17T08:40:00.000Z",
+  "datacontenttype": "application/json",
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+  "tenantid": "t-1001",
+  "data": {
+    "productId": "10001",
+    "tenantId": "t-1001",
+    "version": 4,
+    "changeType": "UPDATED",
+    "title": "无线降噪耳机 Pro",
+    "categoryId": "20001",
+    "status": "ON_SALE",
+    "minPriceAmount": 12900,
+    "coverUrl": "https://cdn.novashop.example.com/p/10001.jpg",
+    "salesCount": 1234,
+    "changedAt": "2026-11-17T08:40:00.000Z"
+  }
+}

@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://novashop.example.com/schemas/events/identity.user.registered.v1.json",
+  "title": "novashop.identity.user.registered.v1",
+  "description": "用户注册事件。identity 注册成功后通过 Outbox 投递。消费方：notification（欢迎消息）、analytics。",
+  "type": "object",
+  "allOf": [
+    { "$ref": "./envelope.json" },
+    {
+      "type": "object",
+      "properties": {
+        "type": { "const": "novashop.identity.user.registered.v1" },
+        "source": { "const": "novashop.identity" },
+        "data": {
+          "type": "object",
+          "required": ["userId", "username", "registeredAt"],
+          "properties": {
+            "userId": { "type": "string" },
+            "tenantId": { "type": "string" },
+            "username": { "type": "string" },
+            "phone": { "type": "string", "description": "脱敏手机号，仅用于通知" },
+            "registeredAt": { "type": "string", "format": "date-time" }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

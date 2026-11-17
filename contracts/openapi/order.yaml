@@ -1,0 +1,393 @@
+openapi: 3.1.0
+info:
+  title: NovaShop Order Service API
+  version: 1.0.0
+  description: |
+    下单、订单状态机、超时关单。Saga 编排 inventory 预占、payment 创建支付单。
+    错误码段：ORD-5000 ~ ORD-5999。
+  contact:
+    name: NovaShop Order Team
+servers:
+  - url: https://api.novashop.example.com/api/v1
+    description: 生产环境
+  - url: http://localhost:8080/api/v1
+    description: 本地开发
+tags:
+  - name: Orders
+    description: 订单
+paths:
+  /orders:
+    post:
+      tags: [Orders]
+      summary: 创建订单
+      description: |
+        S3 写路径。流程：幂等校验 → 取价格快照(catalog gRPC) → 本地事务建单+outbox
+        → 预占库存(inventory gRPC) → 状态流转。P99 预算 500ms。
+        幂等：(user_id, idempotency_key) 唯一索引，24h 内同键返回首次结果。
+      operationId: createOrder
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "./_common.yaml#/components/parameters/IdempotencyKey"
+        - $ref: "./_common.yaml#/components/parameters/RequestId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateOrderRequest" }
+            example:
+              items:
+                - skuId: "10001-1"
+                  quantity: 2
+              addressId: "90001"
+              couponId: null
+              remark: "请尽快发货"
+      responses:
+        "201":
+          description: 订单创建成功（可能已预占库存，状态为 CREATED 或 STOCK_RESERVED）
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/OrderView" }
+              example:
+                data:
+                  orderId: "1839201938472910336"
+                  status: "STOCK_RESERVED"
+                  totalAmount: 19900
+                  payableAmount: 19900
+                  currency: "CNY"
+                  expireAt: "2026-11-17T09:00:00.000Z"
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+        "400": { $ref: "./_common.yaml#/components/responses/BadRequest" }
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "409":
+          description: 库存不足或状态冲突
+          content:
+            application/json:
+              schema: { $ref: "./_common.yaml#/components/schemas/ErrorResponse" }
+              example:
+                code: "INV-4001"
+                message: "库存不足"
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+                timestamp: "2026-11-17T08:30:00.000Z"
+        "429": { $ref: "./_common.yaml#/components/responses/TooManyRequests" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+    get:
+      tags: [Orders]
+      summary: 我的订单列表
+      description: 按状态、时间范围过滤，分页。
+      operationId: listMyOrders
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: "./_common.yaml#/components/schemas/OrderStatus"
+        - $ref: "./_common.yaml#/components/parameters/From"
+        - $ref: "./_common.yaml#/components/parameters/To"
+        - $ref: "./_common.yaml#/components/parameters/Page"
+        - $ref: "./_common.yaml#/components/parameters/Size"
+        - $ref: "./_common.yaml#/components/parameters/Sort"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/ListResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/OrderSummary" }
+        "400": { $ref: "./_common.yaml#/components/responses/BadRequest" }
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+  /orders/{orderId}:
+    get:
+      tags: [Orders]
+      summary: 订单详情
+      description: 含明细、地址快照、状态流转日志。服务端二次校验订单归属。
+      operationId: getOrder
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/OrderDetail" }
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "403": { $ref: "./_common.yaml#/components/responses/Forbidden" }
+        "404":
+          description: 订单不存在
+          content:
+            application/json:
+              schema: { $ref: "./_common.yaml#/components/schemas/ErrorResponse" }
+              example:
+                code: "ORD-5002"
+                message: "订单不存在"
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+                timestamp: "2026-11-17T08:30:00.000Z"
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+  /orders/{orderId}/cancel:
+    post:
+      tags: [Orders]
+      summary: 取消订单
+      description: |
+        仅 CREATED/STOCK_RESERVED/PAYING 状态可取消。取消后释放库存预占、
+        关闭支付单，发布 order.closed。
+      operationId: cancelOrder
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "./_common.yaml#/components/parameters/IdempotencyKey"
+      responses:
+        "200":
+          description: 取消成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/OrderView" }
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "403": { $ref: "./_common.yaml#/components/responses/Forbidden" }
+        "404": { $ref: "./_common.yaml#/components/responses/NotFound" }
+        "409":
+          description: 当前状态不允许取消
+          content:
+            application/json:
+              schema: { $ref: "./_common.yaml#/components/schemas/ErrorResponse" }
+              example:
+                code: "ORD-5001"
+                message: "订单状态不允许该操作"
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+                timestamp: "2026-11-17T08:30:00.000Z"
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+  /orders/{orderId}/pay:
+    post:
+      tags: [Orders]
+      summary: 发起支付
+      description: |
+        创建支付单（调用 payment gRPC），订单状态 → PAYING，返回支付渠道参数。
+        支付超时 30 分钟，超时自动关单。
+      operationId: payOrder
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "./_common.yaml#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [channel]
+              properties:
+                channel:
+                  type: string
+                  enum: [MOCK, ALIPAY, WECHAT]
+                  description: 支付渠道，演示环境默认 MOCK。
+                  example: "MOCK"
+              additionalProperties: false
+      responses:
+        "200":
+          description: 支付单已创建，返回渠道支付参数
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/PaymentIntentView" }
+              example:
+                data:
+                  paymentId: "1939201938472910001"
+                  orderId: "1839201938472910336"
+                  channel: "MOCK"
+                  amount: 19900
+                  currency: "CNY"
+                  status: "PENDING"
+                  payParams:
+                    mockUrl: "https://pay.novashop.example.com/mock/1939201938472910001"
+                  expireAt: "2026-11-17T09:00:00.000Z"
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+        "400": { $ref: "./_common.yaml#/components/responses/BadRequest" }
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "403": { $ref: "./_common.yaml#/components/responses/Forbidden" }
+        "404": { $ref: "./_common.yaml#/components/responses/NotFound" }
+        "409":
+          description: 订单状态不允许支付
+          content:
+            application/json:
+              schema: { $ref: "./_common.yaml#/components/schemas/ErrorResponse" }
+              example:
+                code: "ORD-5001"
+                message: "订单状态不允许支付"
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+                timestamp: "2026-11-17T08:30:00.000Z"
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      $ref: "./_common.yaml#/components/securitySchemes/bearerAuth"
+  schemas:
+    CreateOrderRequest:
+      type: object
+      required: [items, addressId]
+      properties:
+        items:
+          type: array
+          minItems: 1
+          items:
+            type: object
+            required: [skuId, quantity]
+            properties:
+              skuId: { type: string, example: "10001-1" }
+              quantity: { type: integer, minimum: 1, example: 2 }
+            additionalProperties: false
+        addressId:
+          type: string
+          description: 收货地址 ID。
+          example: "90001"
+        couponId:
+          type:
+            - string
+            - "null"
+          description: 优惠券 ID，可空。
+          example: null
+        remark:
+          type: string
+          maxLength: 256
+          description: 订单备注。
+          example: "请尽快发货"
+      additionalProperties: false
+
+    OrderView:
+      type: object
+      required: [orderId, status, payableAmount, currency]
+      properties:
+        orderId:
+          type: string
+          example: "1839201938472910336"
+        status:
+          $ref: "./_common.yaml#/components/schemas/OrderStatus"
+        totalAmount:
+          type: integer
+          format: int64
+          description: 订单总金额（分）。
+          example: 19900
+        payableAmount:
+          type: integer
+          format: int64
+          description: 应付金额（分）。
+          example: 19900
+        currency:
+          $ref: "./_common.yaml#/components/schemas/Currency"
+        expireAt:
+          type: string
+          format: date-time
+          description: 支付超时时间，超时自动关单。
+          example: "2026-11-17T09:00:00.000Z"
+      additionalProperties: false
+
+    OrderSummary:
+      type: object
+      required: [orderId, status, payableAmount, createdAt]
+      properties:
+        orderId: { type: string }
+        status: { $ref: "./_common.yaml#/components/schemas/OrderStatus" }
+        payableAmount: { type: integer, format: int64 }
+        currency: { $ref: "./_common.yaml#/components/schemas/Currency" }
+        itemCount: { type: integer }
+        createdAt: { type: string, format: date-time }
+      additionalProperties: false
+
+    OrderDetail:
+      allOf:
+        - $ref: "#/components/schemas/OrderView"
+        - type: object
+          properties:
+            items:
+              type: array
+              items: { $ref: "./_common.yaml#/components/schemas/OrderItem" }
+            address:
+              $ref: "./_common.yaml#/components/schemas/Address"
+            statusLogs:
+              type: array
+              description: 状态流转日志。
+              items:
+                type: object
+                required: [from, to, event, at]
+                properties:
+                  from: { type: string }
+                  to: { type: string }
+                  event: { type: string }
+                  at: { type: string, format: date-time }
+            createdAt: { type: string, format: date-time }
+            paidAt: { type: string, format: date-time }
+          additionalProperties: false
+
+    PaymentIntentView:
+      type: object
+      required: [paymentId, orderId, channel, amount, currency, status]
+      properties:
+        paymentId:
+          type: string
+          example: "1939201938472910001"
+        orderId:
+          type: string
+          example: "1839201938472910336"
+        channel:
+          type: string
+          enum: [MOCK, ALIPAY, WECHAT]
+        amount:
+          type: integer
+          format: int64
+          example: 19900
+        currency:
+          $ref: "./_common.yaml#/components/schemas/Currency"
+        status:
+          $ref: "./_common.yaml#/components/schemas/PaymentStatus"
+        payParams:
+          type: object
+          description: 渠道支付参数（如二维码 URL、表单字段）。
+          additionalProperties: true
+        expireAt:
+          type: string
+          format: date-time
+      additionalProperties: false

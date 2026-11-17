@@ -1,0 +1,421 @@
+openapi: 3.1.0
+info:
+  title: NovaShop Catalog Service API
+  version: 1.0.0
+  description: |
+    类目、SPU/SKU、价格、上下架。读多写少，含缓存与索引同步（Outbox 发 product.changed）。
+    错误码段：CAT-3000 ~ CAT-3999。
+  contact:
+    name: NovaShop Catalog Team
+servers:
+  - url: https://api.novashop.example.com/api/v1
+    description: 生产环境
+  - url: http://localhost:8080/api/v1
+    description: 本地开发
+tags:
+  - name: Products
+    description: 商品（SPU/SKU）
+  - name: Categories
+    description: 类目
+paths:
+  # -----------------------------------------------------------------
+  # 商品列表
+  # -----------------------------------------------------------------
+  /products:
+    get:
+      tags: [Products]
+      summary: 商品列表（分页）
+      description: |
+        按类目、状态、关键词过滤。读路径：CDN → 网关 → catalog → Redis 缓存 → PG。
+        强缓存：网关返回 Cache-Control: public, max-age=60。
+      operationId: listProducts
+      security: []
+      parameters:
+        - name: categoryId
+          in: query
+          required: false
+          schema: { type: string }
+          description: 类目 ID。
+          example: "20001"
+        - name: status
+          in: query
+          required: false
+          schema:
+            $ref: "./_common.yaml#/components/schemas/ProductStatus"
+          description: 商品状态，默认 ON_SALE。
+        - name: keyword
+          in: query
+          required: false
+          schema: { type: string, maxLength: 64 }
+          description: 标题关键词（精确匹配，复杂检索走 search 服务）。
+          example: "耳机"
+        - $ref: "./_common.yaml#/components/parameters/Page"
+        - $ref: "./_common.yaml#/components/parameters/Size"
+        - $ref: "./_common.yaml#/components/parameters/Sort"
+      responses:
+        "200":
+          description: 成功
+          headers:
+            Cache-Control:
+              schema: { type: string }
+              description: "public, max-age=60"
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/ListResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/ProductSummary" }
+              example:
+                data:
+                  - productId: "10001"
+                    title: "无线降噪耳机"
+                    categoryId: "20001"
+                    status: "ON_SALE"
+                    minPriceAmount: 9950
+                    coverUrl: "https://cdn.novashop.example.com/p/10001.jpg"
+                    salesCount: 1234
+                page: 1
+                size: 20
+                total: 135
+                totalPages: 7
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+        "400": { $ref: "./_common.yaml#/components/responses/BadRequest" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+    post:
+      tags: [Products]
+      summary: 创建商品（运营后台）
+      description: 内部/管理路由，需 OIDC + scope。创建后通过 Outbox 发布 product.changed。
+      operationId: createProduct
+      security:
+        - bearerAuth: []
+      parameters:
+        - $ref: "./_common.yaml#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ProductCreateRequest" }
+      responses:
+        "201":
+          description: 创建成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/ProductDetail" }
+        "400": { $ref: "./_common.yaml#/components/responses/BadRequest" }
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "403": { $ref: "./_common.yaml#/components/responses/Forbidden" }
+        "409": { $ref: "./_common.yaml#/components/responses/Conflict" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+  # -----------------------------------------------------------------
+  # 商品详情
+  # -----------------------------------------------------------------
+  /products/{productId}:
+    get:
+      tags: [Products]
+      summary: 商品详情（含 SKU 列表）
+      description: |
+        S1 读路径。缓存 TTL 300s + 抖动；BFF 裁剪后返回前端，移除成本价等内部字段。
+      operationId: getProduct
+      security: []
+      parameters:
+        - name: productId
+          in: path
+          required: true
+          schema: { type: string }
+          description: SPU ID。
+          example: "10001"
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/ProductDetail" }
+              example:
+                data:
+                  productId: "10001"
+                  title: "无线降噪耳机"
+                  categoryId: "20001"
+                  status: "ON_SALE"
+                  description: "主动降噪，续航 30 小时"
+                  coverUrls:
+                    - "https://cdn.novashop.example.com/p/10001-a.jpg"
+                  minPriceAmount: 9950
+                  skus:
+                    - skuId: "10001-1"
+                      attributes: { color: "黑色" }
+                      priceAmount: 9950
+                      status: "ON_SALE"
+                  createdAt: "2026-11-01T00:00:00.000Z"
+                  version: 3
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+        "404":
+          description: 商品不存在或已删除
+          content:
+            application/json:
+              schema: { $ref: "./_common.yaml#/components/schemas/ErrorResponse" }
+              example:
+                code: "CAT-3001"
+                message: "商品不存在"
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+                timestamp: "2026-11-17T08:30:00.000Z"
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+    put:
+      tags: [Products]
+      summary: 全量更新商品（运营后台）
+      description: 全量替换商品信息；version 乐观锁，冲突返回 412。更新后发 product.changed。
+      operationId: updateProduct
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: productId
+          in: path
+          required: true
+          schema: { type: string }
+        - $ref: "./_common.yaml#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ProductUpdateRequest" }
+      responses:
+        "200":
+          description: 更新成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/ProductDetail" }
+        "400": { $ref: "./_common.yaml#/components/responses/BadRequest" }
+        "404": { $ref: "./_common.yaml#/components/responses/NotFound" }
+        "412": { $ref: "./_common.yaml#/components/responses/PreconditionFailed" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+    delete:
+      tags: [Products]
+      summary: 下架并软删除商品（运营后台）
+      operationId: deleteProduct
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: productId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "204":
+          description: 删除成功
+        "404": { $ref: "./_common.yaml#/components/responses/NotFound" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+  # -----------------------------------------------------------------
+  # 类目树
+  # -----------------------------------------------------------------
+  /categories:
+    get:
+      tags: [Categories]
+      summary: 查询类目树
+      description: 返回完整类目树，强缓存 5 分钟（Caffeine + Redis 两级）。
+      operationId: listCategories
+      security: []
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: array
+                        items: { $ref: "#/components/schemas/CategoryNode" }
+              example:
+                data:
+                  - categoryId: "20001"
+                    name: "数码"
+                    children:
+                      - categoryId: "20002"
+                        name: "耳机"
+                        children: []
+                requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      $ref: "./_common.yaml#/components/securitySchemes/bearerAuth"
+  schemas:
+    ProductSummary:
+      type: object
+      required: [productId, title, status, minPriceAmount]
+      properties:
+        productId:
+          type: string
+          example: "10001"
+        title:
+          type: string
+          example: "无线降噪耳机"
+        categoryId:
+          type: string
+          example: "20001"
+        status:
+          $ref: "./_common.yaml#/components/schemas/ProductStatus"
+        minPriceAmount:
+          type: integer
+          format: int64
+          description: SKU 最低价格（分）。
+          example: 9950
+        coverUrl:
+          type: string
+          format: uri
+        salesCount:
+          type: integer
+          example: 1234
+      additionalProperties: false
+
+    ProductDetail:
+      type: object
+      required: [productId, title, categoryId, status, skus, version]
+      properties:
+        productId:
+          type: string
+          example: "10001"
+        title:
+          type: string
+          example: "无线降噪耳机"
+        categoryId:
+          type: string
+          example: "20001"
+        status:
+          $ref: "./_common.yaml#/components/schemas/ProductStatus"
+        description:
+          type: string
+          example: "主动降噪，续航 30 小时"
+        coverUrls:
+          type: array
+          items: { type: string, format: uri }
+        minPriceAmount:
+          type: integer
+          format: int64
+          example: 9950
+        skus:
+          type: array
+          items: { $ref: "#/components/schemas/SkuView" }
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        version:
+          type: integer
+          description: 乐观锁版本号，CDC 同步与索引更新以此为准。
+          example: 3
+      additionalProperties: false
+
+    SkuView:
+      type: object
+      required: [skuId, attributes, priceAmount, status]
+      properties:
+        skuId:
+          type: string
+          example: "10001-1"
+        attributes:
+          type: object
+          additionalProperties: { type: string }
+          example: { color: "黑色" }
+        priceAmount:
+          type: integer
+          format: int64
+          example: 9950
+        status:
+          $ref: "./_common.yaml#/components/schemas/ProductStatus"
+      additionalProperties: false
+
+    ProductCreateRequest:
+      type: object
+      required: [title, categoryId, skus]
+      properties:
+        title: { type: string, maxLength: 256 }
+        categoryId: { type: string }
+        description: { type: string, maxLength: 4000 }
+        coverUrls:
+          type: array
+          items: { type: string, format: uri }
+        skus:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/SkuCreate" }
+      additionalProperties: false
+
+    ProductUpdateRequest:
+      type: object
+      required: [title, categoryId, skus, version]
+      properties:
+        title: { type: string, maxLength: 256 }
+        categoryId: { type: string }
+        description: { type: string, maxLength: 4000 }
+        coverUrls:
+          type: array
+          items: { type: string, format: uri }
+        status: { $ref: "./_common.yaml#/components/schemas/ProductStatus" }
+        skus:
+          type: array
+          minItems: 1
+          items: { $ref: "#/components/schemas/SkuCreate" }
+        version:
+          type: integer
+          description: 当前版本号，乐观锁校验。
+      additionalProperties: false
+
+    SkuCreate:
+      type: object
+      required: [attributes, priceAmount]
+      properties:
+        attributes:
+          type: object
+          additionalProperties: { type: string }
+        priceAmount:
+          type: integer
+          format: int64
+          minimum: 0
+      additionalProperties: false
+
+    CategoryNode:
+      type: object
+      required: [categoryId, name]
+      properties:
+        categoryId:
+          type: string
+          example: "20001"
+        name:
+          type: string
+          example: "数码"
+        sort:
+          type: integer
+          example: 1
+        children:
+          type: array
+          items: { $ref: "#/components/schemas/CategoryNode" }
+      additionalProperties: false

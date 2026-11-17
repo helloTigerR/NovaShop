@@ -1,0 +1,53 @@
+// Identity Service - 用户认证与资料查询（内部 gRPC）。
+// BFF 校验 JWT 后如需用户资料，调用本服务。
+syntax = "proto3";
+
+package novashop.identity.v1;
+
+option java_multiple_files = true;
+option java_package = "com.novashop.identity.v1";
+option go_package = "novashop/proto/identity/v1;identityv1";
+
+import "google/protobuf/timestamp.proto";
+
+service IdentityService {
+  // 按 ID 批量查询用户（BFF/order 展示用）。
+  rpc BatchGetUsers(BatchGetUsersRequest) returns (BatchGetUsersResponse);
+
+  // 校验并解析 JWT（网关/BFF 内部用，返回用户上下文）。
+  rpc VerifyToken(VerifyTokenRequest) returns (VerifyTokenResponse);
+}
+
+// ---------------------------------------------------------------------------
+// BatchGetUsers
+// ---------------------------------------------------------------------------
+message BatchGetUsersRequest {
+  repeated string user_ids = 1;
+}
+
+message UserView {
+  string user_id = 1;
+  string username = 2;
+  string nickname = 3;
+  string avatar_url = 4;
+  google.protobuf.Timestamp created_at = 5;
+}
+
+message BatchGetUsersResponse {
+  repeated UserView users = 1;
+}
+
+// ---------------------------------------------------------------------------
+// VerifyToken
+// ---------------------------------------------------------------------------
+message VerifyTokenRequest {
+  string access_token = 1;
+}
+
+message VerifyTokenResponse {
+  bool valid = 1;
+  string user_id = 2;
+  string tenant_id = 3;
+  repeated string scopes = 4;
+  google.protobuf.Timestamp expire_at = 5;
+}

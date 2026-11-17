@@ -1,0 +1,507 @@
+# Common OpenAPI components shared across NovaShop services.
+# Referenced by per-service specs via relative $ref:
+#   $ref: "./_common.yaml#/components/schemas/ErrorResponse"
+#
+# Conventions: see docs/05-业务服务与API契约规范.md §3.
+openapi: 3.1.0
+info:
+  title: NovaShop Common Components
+  version: 1.0.0
+  description: |
+    公共组件：统一响应结构、错误体、分页、通用参数、安全方案。
+    所有服务契约必须引用本文件的 `components`，禁止自行定义重复结构。
+components:
+  # ---------------------------------------------------------------------
+  # 安全方案
+  # ---------------------------------------------------------------------
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: |
+        RS256 JWT，由 identity 签发，网关校验签名/过期/受众后注入
+        `X-User-Id` / `X-Tenant-Id` 头。服务端二次校验资源归属。
+    hmacAuth:
+      type: apiKey
+      in: header
+      name: X-Signature
+      description: |
+        第三方回调 HMAC-SHA256 签名，配合 `X-Timestamp` 与 `X-Nonce`，
+        时间戳窗口 5 分钟，nonce 去重。仅支付回调路由使用。
+    internalKeyAuth:
+      type: apiKey
+      in: header
+      name: X-Internal-Key
+      description: |
+        内部服务间 Key-Auth（dev）；prod 走 mTLS。仅 `/internal/*` 路由。
+
+  # ---------------------------------------------------------------------
+  # 通用参数
+  # ---------------------------------------------------------------------
+  parameters:
+    RequestId:
+      name: X-Request-Id
+      in: header
+      required: false
+      schema:
+        type: string
+        format: ulid
+      description: 入口生成的请求 ID（ULID），全链路透传；未提供时由网关生成。
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema:
+        type: string
+        format: ulid
+        minLength: 26
+        maxLength: 32
+      description: |
+        写接口幂等键（ULID），24h 内同键返回首次结果。
+        服务端以 (user_id, idempotency_key) 唯一索引去重。
+    IfMatch:
+      name: If-Match
+      in: header
+      required: false
+      schema:
+        type: string
+      description: 乐观锁版本号，更新资源时携带，冲突返回 412。
+    Page:
+      name: page
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        default: 1
+      description: 页码，从 1 开始。
+    Size:
+      name: size
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 20
+      description: 每页条数，最大 100。
+    Sort:
+      name: sort
+      in: query
+      required: false
+      schema:
+        type: string
+        pattern: "^[a-zA-Z][a-zA-Z0-9_]*(,asc|,desc)?$"
+      description: 排序字段与方向，如 `createdAt,desc`；默认升序。
+    From:
+      name: from
+      in: query
+      required: false
+      schema:
+        type: string
+        format: date-time
+      description: 时间范围起（闭区间），ISO-8601 UTC。
+    To:
+      name: to
+      in: query
+      required: false
+      schema:
+        type: string
+        format: date-time
+      description: 时间范围止（开区间），ISO-8601 UTC。
+
+  # ---------------------------------------------------------------------
+  # 通用响应头
+  # ---------------------------------------------------------------------
+  headers:
+    RequestId:
+      description: 请求 ID（ULID），全链路透传。
+      schema:
+        type: string
+    RetryAfter:
+      description: 限流后建议重试等待秒数。
+      schema:
+        type: integer
+    RateLimitRemaining:
+      description: 当前窗口剩余配额。
+      schema:
+        type: integer
+
+  # ---------------------------------------------------------------------
+  # 通用 Schema
+  # ---------------------------------------------------------------------
+  schemas:
+    # ---- 统一响应包装 ----
+    SingleResponse:
+      type: object
+      description: 单资源成功响应统一结构。
+      required: [data, requestId]
+      properties:
+        data:
+          description: 业务数据对象，结构由各接口定义。
+        requestId:
+          type: string
+          format: ulid
+          description: 请求 ID（ULID）。
+          example: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+      additionalProperties: false
+
+    ListResponse:
+      type: object
+      description: 列表成功响应统一结构。
+      required: [data, page, size, total, requestId]
+      properties:
+        data:
+          type: array
+          description: 业务数据数组，元素结构由各接口定义。
+          items: {}
+        page:
+          type: integer
+          minimum: 1
+          example: 1
+        size:
+          type: integer
+          minimum: 1
+          maximum: 100
+          example: 20
+        total:
+          type: integer
+          minimum: 0
+          example: 135
+        totalPages:
+          type: integer
+          minimum: 0
+          example: 7
+        requestId:
+          type: string
+          format: ulid
+          example: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+      additionalProperties: false
+
+    # ---- 错误体（RFC 7807 语义） ----
+    ErrorResponse:
+      type: object
+      description: |
+        统一错误响应。错误码分段见 05 §3.3：
+        COM-1xxx 通用、IDN-2xxx identity、CAT-3xxx catalog、
+        INV-4xxx inventory、ORD-5xxx order、PAY-6xxx payment、CRT-7xxx cart。
+      required: [code, message, requestId, timestamp]
+      properties:
+        code:
+          type: string
+          pattern: "^[A-Z]{3}-\\d{4}$"
+          description: 业务错误码，一经发布不复用。
+          example: "ORD-5001"
+        message:
+          type: string
+          description: 面向开发者的可读错误信息。
+          example: "订单状态不允许该操作"
+        details:
+          type: array
+          description: 字段级错误明细（参数校验失败时填充）。
+          items:
+            type: object
+            required: [field, reason]
+            properties:
+              field:
+                type: string
+                example: "items[0].quantity"
+              reason:
+                type: string
+                example: "必须为正整数"
+        type:
+          type: string
+          format: uri
+          description: RFC 7807 错误类型 URI（可选）。
+          example: "https://novashop.example.com/errors/ORD-5001"
+        instance:
+          type: string
+          format: uri
+          description: 触发错误的资源实例（可选）。
+          example: "/api/v1/orders/1839201938472910336"
+        requestId:
+          type: string
+          format: ulid
+          example: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+        timestamp:
+          type: string
+          format: date-time
+          example: "2026-11-17T08:30:00.000Z"
+      additionalProperties: false
+
+    # ---- 通用枚举 ----
+    Currency:
+      type: string
+      enum: [CNY, USD]
+      description: 货币代码，默认 CNY。
+      example: "CNY"
+
+    OrderStatus:
+      type: string
+      enum:
+        - CREATED
+        - STOCK_RESERVED
+        - PAYING
+        - PAID
+        - FULFILLING
+        - COMPLETED
+        - REFUNDING
+        - CLOSED
+      description: |
+        订单状态机。流转必须经 Order.transition(event) 单入口，
+        禁止直接 setStatus。见 05 §2.4 状态图。
+      example: "CREATED"
+
+    PaymentStatus:
+      type: string
+      enum:
+        - PENDING
+        - SUCCEEDED
+        - FAILED
+        - CLOSED
+        - REFUNDED
+      description: 支付单状态。只允许 PENDING→SUCCEEDED/FAILED/CLOSED。
+      example: "PENDING"
+
+    StockReservationStatus:
+      type: string
+      enum:
+        - RESERVED
+        - RELEASED
+        - DEDUCTED
+        - EXPIRED
+      description: 库存预占记录状态。
+      example: "RESERVED"
+
+    ProductStatus:
+      type: string
+      enum:
+        - DRAFT
+        - ON_SALE
+        - OFF_SALE
+        - DELETED
+      description: 商品上下架状态。
+      example: "ON_SALE"
+
+    # ---- 金额（整数分） ----
+    Money:
+      type: object
+      description: 金额对象，单位为分（整数），禁止浮点。
+      required: [amount, currency]
+      properties:
+        amount:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 金额，单位分。
+          example: 19900
+        currency:
+          $ref: "#/components/schemas/Currency"
+      additionalProperties: false
+
+    # ---- 地址 ----
+    Address:
+      type: object
+      description: 收货地址快照。
+      required: [name, phone, country, province, city, district, detail]
+      properties:
+        name:
+          type: string
+          maxLength: 64
+          example: "张三"
+        phone:
+          type: string
+          pattern: "^1[3-9]\\d{9}$"
+          description: 手机号，日志中需脱敏。
+          example: "13800138000"
+        country:
+          type: string
+          example: "中国"
+        province:
+          type: string
+          example: "浙江省"
+        city:
+          type: string
+          example: "杭州市"
+        district:
+          type: string
+          example: "西湖区"
+        detail:
+          type: string
+          maxLength: 256
+          example: "文三路 478 号华星时代广场"
+        zipCode:
+          type: string
+          maxLength: 10
+          example: "310013"
+      additionalProperties: false
+
+    # ---- 订单明细（价格快照） ----
+    OrderItem:
+      type: object
+      description: 订单明细，含价格快照，下单后不可变。
+      required: [skuId, quantity, unitPriceAmount, subtotalAmount]
+      properties:
+        skuId:
+          type: string
+          description: SKU ID（雪花 ID 字符串化）。
+          example: "10001"
+        skuName:
+          type: string
+          description: 下单时的 SKU 名称快照。
+          example: "无线降噪耳机 黑色"
+        quantity:
+          type: integer
+          minimum: 1
+          example: 2
+        unitPriceAmount:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 下单时单价快照（分）。
+          example: 9950
+        subtotalAmount:
+          type: integer
+          format: int64
+          minimum: 0
+          description: 小计 = 单价 × 数量（分）。
+          example: 19900
+      additionalProperties: false
+
+    # ---- 分页查询参数（复用） ----
+    PageQuery:
+      type: object
+      properties:
+        page: { $ref: "#/components/schemas/_PageParam" }
+        size: { $ref: "#/components/schemas/_SizeParam" }
+        sort: { $ref: "#/components/schemas/_SortParam" }
+
+    _PageParam:
+      type: integer
+      minimum: 1
+      default: 1
+    _SizeParam:
+      type: integer
+      minimum: 1
+      maximum: 100
+      default: 20
+    _SortParam:
+      type: string
+      pattern: "^[a-zA-Z][a-zA-Z0-9_]*(,asc|,desc)?$"
+
+  # ---------------------------------------------------------------------
+  # 通用响应
+  # ---------------------------------------------------------------------
+  responses:
+    BadRequest:
+      description: 参数校验失败。
+      headers:
+        X-Request-Id: { $ref: "#/components/headers/RequestId" }
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: "COM-1001"
+            message: "参数校验失败"
+            details:
+              - field: "items[0].quantity"
+                reason: "必须为正整数"
+            requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+            timestamp: "2026-11-17T08:30:00.000Z"
+    Unauthorized:
+      description: 未认证或令牌失效。
+      headers:
+        WWW-Authenticate:
+          schema: { type: string }
+        X-Request-Id: { $ref: "#/components/headers/RequestId" }
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: "IDN-2001"
+            message: "令牌过期或签名无效"
+            requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+            timestamp: "2026-11-17T08:30:00.000Z"
+    Forbidden:
+      description: 无权限访问该资源。
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: "COM-1003"
+            message: "无权访问该资源"
+            requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+            timestamp: "2026-11-17T08:30:00.000Z"
+    NotFound:
+      description: 资源不存在。
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: "CAT-3001"
+            message: "商品不存在"
+            requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+            timestamp: "2026-11-17T08:30:00.000Z"
+    Conflict:
+      description: 资源状态冲突（如库存不足、状态机不允许）。
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: "INV-4001"
+            message: "库存不足"
+            requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+            timestamp: "2026-11-17T08:30:00.000Z"
+    TooManyRequests:
+      description: 触发限流。
+      headers:
+        Retry-After: { $ref: "#/components/headers/RetryAfter" }
+        X-RateLimit-Remaining: { $ref: "#/components/headers/RateLimitRemaining" }
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: "COM-1002"
+            message: "请求过于频繁，请稍后重试"
+            requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+            timestamp: "2026-11-17T08:30:00.000Z"
+    PreconditionFailed:
+      description: 乐观锁版本冲突（If-Match 不匹配）。
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: "COM-1004"
+            message: "资源已被他人修改，请刷新后重试"
+            requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+            timestamp: "2026-11-17T08:30:00.000Z"
+    InternalServerError:
+      description: 服务内部错误（不含堆栈）。
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: "COM-1999"
+            message: "服务内部错误"
+            requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+            timestamp: "2026-11-17T08:30:00.000Z"
+    ServiceUnavailable:
+      description: 服务暂不可用（熔断或过载）。
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/ErrorResponse"
+          example:
+            code: "COM-1998"
+            message: "服务暂不可用，请稍后重试"
+            requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
+            timestamp: "2026-11-17T08:30:00.000Z"

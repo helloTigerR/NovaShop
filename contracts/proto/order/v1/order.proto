@@ -1,0 +1,133 @@
+// Order Service - 订单创建与查询（内部 gRPC，供 BFF 调用）。
+// 下单 Saga 编排：catalog 取价 → 本地建单+outbox → inventory 预占 → 状态流转。
+syntax = "proto3";
+
+package novashop.order.v1;
+
+option java_multiple_files = true;
+option java_package = "com.novashop.order.v1";
+option go_package = "novashop/proto/order/v1;orderv1";
+
+import "common/v1/common.proto";
+import "google/protobuf/timestamp.proto";
+
+service OrderService {
+  // 创建订单（BFF 调用，deadline 3s）。
+  rpc CreateOrder(CreateOrderRequest) returns (CreateOrderResponse);
+
+  // 查询订单详情。
+  rpc GetOrder(GetOrderRequest) returns (GetOrderResponse);
+
+  // 查询用户订单列表。
+  rpc ListOrders(ListOrdersRequest) returns (ListOrdersResponse);
+
+  // 取消订单（释放库存 + 关支付单）。
+  rpc CancelOrder(CancelOrderRequest) returns (CancelOrderResponse);
+}
+
+// ---------------------------------------------------------------------------
+// CreateOrder
+// ---------------------------------------------------------------------------
+message CreateOrderRequest {
+  string user_id = 1;
+  string tenant_id = 2;
+  repeated OrderItemRequest items = 3;
+  string address_id = 4;
+  string coupon_id = 5;  // 可空
+  string remark = 6;
+  string idempotency_key = 7; // ULID
+}
+
+message OrderItemRequest {
+  string sku_id = 1;
+  int32 quantity = 2;
+}
+
+message CreateOrderResponse {
+  string order_id = 1;
+  OrderStatus status = 2;
+  int64 total_amount = 3;
+  int64 payable_amount = 4;
+  string currency = 5;
+  google.protobuf.Timestamp expire_at = 6;
+}
+
+// ---------------------------------------------------------------------------
+// GetOrder
+// ---------------------------------------------------------------------------
+message GetOrderRequest {
+  string order_id = 1;
+  string user_id = 2; // 归属校验
+}
+
+message OrderView {
+  string order_id = 1;
+  string user_id = 2;
+  OrderStatus status = 3;
+  int64 total_amount = 4;
+  int64 payable_amount = 5;
+  string currency = 6;
+  repeated common.v1.OrderItem items = 7;
+  common.v1.Address address = 8;
+  google.protobuf.Timestamp created_at = 9;
+  google.protobuf.Timestamp paid_at = 10;
+  google.protobuf.Timestamp expire_at = 11;
+  int64 version = 12;
+}
+
+message GetOrderResponse {
+  OrderView order = 1;
+}
+
+// ---------------------------------------------------------------------------
+// ListOrders
+// ---------------------------------------------------------------------------
+message ListOrdersRequest {
+  string user_id = 1;
+  OrderStatus status = 2;          // 可选过滤
+  google.protobuf.Timestamp from = 3;
+  google.protobuf.Timestamp to = 4;
+  common.v1.PageRequest page = 5;
+}
+
+message OrderSummaryView {
+  string order_id = 1;
+  OrderStatus status = 2;
+  int64 payable_amount = 3;
+  string currency = 4;
+  int32 item_count = 5;
+  google.protobuf.Timestamp created_at = 6;
+}
+
+message ListOrdersResponse {
+  repeated OrderSummaryView orders = 1;
+  common.v1.PageResponse page = 2;
+}
+
+// ---------------------------------------------------------------------------
+// CancelOrder
+// ---------------------------------------------------------------------------
+message CancelOrderRequest {
+  string order_id = 1;
+  string user_id = 2;
+  string reason = 3;
+}
+
+message CancelOrderResponse {
+  OrderStatus status = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0;
+  ORDER_STATUS_CREATED = 1;
+  ORDER_STATUS_STOCK_RESERVED = 2;
+  ORDER_STATUS_PAYING = 3;
+  ORDER_STATUS_PAID = 4;
+  ORDER_STATUS_FULFILLING = 5;
+  ORDER_STATUS_COMPLETED = 6;
+  ORDER_STATUS_REFUNDING = 7;
+  ORDER_STATUS_CLOSED = 8;
+}

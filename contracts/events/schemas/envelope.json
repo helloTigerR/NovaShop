@@ -1,0 +1,74 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://novashop.example.com/schemas/events/envelope.v1.json",
+  "title": "NovaShop CloudEvents Envelope v1",
+  "description": "所有领域事件的统一信封，遵循 CloudEvents 1.0 子集。见 docs/05 §5.1。",
+  "type": "object",
+  "required": [
+    "specversion",
+    "id",
+    "source",
+    "type",
+    "subject",
+    "time",
+    "datacontenttype",
+    "traceparent",
+    "data"
+  ],
+  "properties": {
+    "specversion": {
+      "type": "string",
+      "const": "1.0",
+      "description": "CloudEvents 规范版本。"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[0-9A-Z]{26}$",
+      "description": "ULID，全局唯一，消费去重键。",
+      "example": "01J8Z3K6Q9WQ3M2T7V0N5B4C1Z"
+    },
+    "source": {
+      "type": "string",
+      "pattern": "^novashop\\.[a-z]+$",
+      "description": "生产服务名，如 novashop.order。",
+      "example": "novashop.order"
+    },
+    "type": {
+      "type": "string",
+      "pattern": "^novashop\\.[a-z]+\\.[a-z]+\\.[a-z]+\\.v[0-9]+$",
+      "description": "事件类型，格式 novashop.{context}.{entity}.{event}.v{n}。",
+      "example": "novashop.order.order.created.v1"
+    },
+    "subject": {
+      "type": "string",
+      "description": "资源路径，便于按聚合查询。",
+      "example": "orders/1839201938472910336"
+    },
+    "time": {
+      "type": "string",
+      "format": "date-time",
+      "description": "事件发生时间（非发送时间），ISO-8601 UTC。",
+      "example": "2026-11-17T08:30:00.000Z"
+    },
+    "datacontenttype": {
+      "type": "string",
+      "const": "application/json",
+      "description": "数据内容类型，统一 application/json。"
+    },
+    "traceparent": {
+      "type": "string",
+      "description": "W3C traceparent，异步链路透传。",
+      "example": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    },
+    "tenantid": {
+      "type": "string",
+      "description": "租户 ID（多租户服务必填）。",
+      "example": "t-1001"
+    },
+    "data": {
+      "type": "object",
+      "description": "事件负载，仅含消费方所需字段，禁止整表序列化。结构由各事件 schema 定义。"
+    }
+  },
+  "additionalProperties": false
+}

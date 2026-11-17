@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://novashop.example.com/schemas/events/order.order.closed.v1.json",
+  "title": "novashop.order.order.closed.v1",
+  "description": "订单关闭事件（超时/取消/支付失败）。触发库存释放与支付单关闭。消费方：inventory（释放预占）、payment（关支付单）、notification。",
+  "type": "object",
+  "allOf": [
+    { "$ref": "./envelope.json" },
+    {
+      "type": "object",
+      "properties": {
+        "type": { "const": "novashop.order.order.closed.v1" },
+        "source": { "const": "novashop.order" },
+        "data": {
+          "type": "object",
+          "required": ["orderId", "userId", "reason", "closedAt"],
+          "properties": {
+            "orderId": { "type": "string" },
+            "userId": { "type": "string" },
+            "tenantId": { "type": "string" },
+            "reason": {
+              "type": "string",
+              "enum": ["TIMEOUT", "USER_CANCEL", "PAYMENT_FAILED", "STOCK_INSUFFICIENT"],
+              "description": "关闭原因"
+            },
+            "closedAt": { "type": "string", "format": "date-time" }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

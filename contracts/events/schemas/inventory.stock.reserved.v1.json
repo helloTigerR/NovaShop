@@ -1,0 +1,40 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://novashop.example.com/schemas/events/inventory.stock.reserved.v1.json",
+  "title": "novashop.inventory.stock.reserved.v1",
+  "description": "库存预占成功事件。消费方：notification（可选）、analytics。order 通过 gRPC 同步获取 reservationId，不依赖此事件。",
+  "type": "object",
+  "allOf": [
+    { "$ref": "./envelope.json" },
+    {
+      "type": "object",
+      "properties": {
+        "type": { "const": "novashop.inventory.stock.reserved.v1" },
+        "source": { "const": "novashop.inventory" },
+        "data": {
+          "type": "object",
+          "required": ["reservationId", "orderId", "items", "expireAt"],
+          "properties": {
+            "reservationId": { "type": "string" },
+            "orderId": { "type": "string" },
+            "tenantId": { "type": "string" },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": ["skuId", "quantity"],
+                "properties": {
+                  "skuId": { "type": "string" },
+                  "quantity": { "type": "integer", "minimum": 1 }
+                },
+                "additionalProperties": false
+              }
+            },
+            "expireAt": { "type": "string", "format": "date-time" }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,32 @@
+#!/bin/sh
+# Maven Wrapper script - downloads Maven 3.9.9 if not present
+# 仅需 JDK 21，无需预装 Maven
+
+MAVEN_PROJECTBASEDIR="${MAVEN_BASEDIR:-$(cd "$(dirname "$0")" && pwd)}"
+WRAPPER_JAR="$MAVEN_PROJECTBASEDIR/.mvn/wrapper/maven-wrapper.jar"
+WRAPPER_PROPS="$MAVEN_PROJECTBASEDIR/.mvn/wrapper/maven-wrapper.properties"
+
+if [ ! -f "$WRAPPER_JAR" ]; then
+  echo "Maven wrapper jar not found: $WRAPPER_JAR" >&2
+  exit 1
+fi
+
+# 提取 distributionUrl
+DISTRIBUTION_URL=$(grep '^distributionUrl=' "$WRAPPER_PROPS" | cut -d= -f2-)
+
+if [ -z "$JAVA_HOME" ]; then
+  JAVA_EXEC="java"
+else
+  JAVA_EXEC="$JAVA_HOME/bin/java"
+fi
+
+if ! "$JAVA_EXEC" -version >/dev/null 2>&1; then
+  echo "Java not found. Please install JDK 21." >&2
+  exit 1
+fi
+
+exec "$JAVA_EXEC" \
+  -classpath "$WRAPPER_JAR" \
+  "-Dmaven.multiModuleProjectDirectory=$MAVEN_PROJECTBASEDIR" \
+  org.apache.maven.wrapper.MavenWrapperMain \
+  "$@"

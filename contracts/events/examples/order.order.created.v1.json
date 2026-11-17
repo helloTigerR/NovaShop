@@ -1,0 +1,27 @@
+{
+  "specversion": "1.0",
+  "id": "01J8Z3K6Q9WQ3M2T7V0N5B4C1Z",
+  "source": "novashop.order",
+  "type": "novashop.order.order.created.v1",
+  "subject": "orders/1839201938472910336",
+  "time": "2026-11-17T08:30:00.000Z",
+  "datacontenttype": "application/json",
+  "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+  "tenantid": "t-1001",
+  "data": {
+    "orderId": "1839201938472910336",
+    "userId": "1839201938472910001",
+    "tenantId": "t-1001",
+    "totalAmount": 19900,
+    "payableAmount": 19900,
+    "currency": "CNY",
+    "items": [
+      {
+        "skuId": "10001-1",
+        "quantity": 2,
+        "unitPriceAmount": 9950
+      }
+    ],
+    "expireAt": "2026-11-17T09:00:00.000Z"
+  }
+}

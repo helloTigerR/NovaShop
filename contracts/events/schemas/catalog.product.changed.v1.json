@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://novashop.example.com/schemas/events/catalog.product.changed.v1.json",
+  "title": "novashop.catalog.product.changed.v1",
+  "description": "商品变更事件。catalog 通过 Outbox 投递（或 CDC 从 PG WAL 捕获）。消费方：search（索引 upsert，按 version 丢弃旧消息）、analytics。key=productId 保证同商品有序。",
+  "type": "object",
+  "allOf": [
+    { "$ref": "./envelope.json" },
+    {
+      "type": "object",
+      "properties": {
+        "type": { "const": "novashop.catalog.product.changed.v1" },
+        "source": { "const": "novashop.catalog" },
+        "data": {
+          "type": "object",
+          "required": ["productId", "version", "changeType"],
+          "properties": {
+            "productId": { "type": "string" },
+            "tenantId": { "type": "string" },
+            "version": { "type": "integer", "description": "商品版本号，消费方以此做幂等与乱序丢弃" },
+            "changeType": { "type": "string", "enum": ["CREATED", "UPDATED", "DELETED"] },
+            "title": { "type": "string" },
+            "categoryId": { "type": "string" },
+            "status": { "type": "string", "enum": ["DRAFT", "ON_SALE", "OFF_SALE", "DELETED"] },
+            "minPriceAmount": { "type": "integer", "format": "int64", "description": "分" },
+            "coverUrl": { "type": "string", "format": "uri" },
+            "salesCount": { "type": "integer" },
+            "changedAt": { "type": "string", "format": "date-time" }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

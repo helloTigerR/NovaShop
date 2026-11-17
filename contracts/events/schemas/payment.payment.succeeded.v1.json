@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://novashop.example.com/schemas/events/payment.payment.succeeded.v1.json",
+  "title": "novashop.payment.payment.succeeded.v1",
+  "description": "支付成功事件。payment 收到渠道回调验签后事务更新支付单+Outbox 投递。消费方：order（状态→PAID，扣减库存）、notification、analytics。",
+  "type": "object",
+  "allOf": [
+    { "$ref": "./envelope.json" },
+    {
+      "type": "object",
+      "properties": {
+        "type": { "const": "novashop.payment.payment.succeeded.v1" },
+        "source": { "const": "novashop.payment" },
+        "data": {
+          "type": "object",
+          "required": ["paymentId", "orderId", "amount", "currency", "channelTxnId", "paidAt"],
+          "properties": {
+            "paymentId": { "type": "string" },
+            "orderId": { "type": "string" },
+            "userId": { "type": "string" },
+            "tenantId": { "type": "string" },
+            "amount": { "type": "integer", "format": "int64", "description": "分" },
+            "currency": { "type": "string", "enum": ["CNY", "USD"] },
+            "channel": { "type": "string", "enum": ["MOCK", "ALIPAY", "WECHAT"] },
+            "channelTxnId": { "type": "string", "description": "渠道交易号" },
+            "paidAt": { "type": "string", "format": "date-time" }
+          },
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

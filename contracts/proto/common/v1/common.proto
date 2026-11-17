@@ -1,0 +1,60 @@
+// NovaShop 公共 proto 类型。
+// 所有服务 proto 应 import 本文件以复用 Money / Address / 分页等通用结构。
+// 约定见 docs/05-业务服务与API契约规范.md §4。
+syntax = "proto3";
+
+package novashop.common.v1;
+
+option java_multiple_files = true;
+option java_package = "com.novashop.common.v1";
+option go_package = "novashop/proto/common/v1;commonv1";
+
+// 金额，单位为分（整数），禁止浮点。
+message Money {
+  int64 amount = 1;   // 金额（分）
+  string currency = 2; // 货币代码，默认 CNY
+}
+
+// 收货地址快照。
+message Address {
+  string name = 1;
+  string phone = 2;
+  string country = 3;
+  string province = 4;
+  string city = 5;
+  string district = 6;
+  string detail = 7;
+  string zip_code = 8;
+}
+
+// 分页请求。
+message PageRequest {
+  int32 page = 1;  // 从 1 开始
+  int32 size = 2;  // ≤ 100
+  string sort = 3; // 字段,asc|desc
+}
+
+// 分页响应元数据。
+message PageResponse {
+  int32 page = 1;
+  int32 size = 2;
+  int64 total = 3;
+  int32 total_pages = 4;
+}
+
+// 订单明细（价格快照），跨 order/inventory 复用。
+message OrderItem {
+  string sku_id = 1;
+  string sku_name = 2;
+  int32 quantity = 3;
+  int64 unit_price_amount = 4; // 分
+  int64 subtotal_amount = 5;   // 分
+}
+
+// 通用错误详情，配合 google.rpc.Status.details 使用。
+// 业务错误码分段见 05 §3.3。
+message ErrorInfo {
+  string reason = 1;    // 业务错误码，如 ORD-5001
+  string domain = 2;    // 错误域，如 order
+  map<string, string> metadata = 3;
+}

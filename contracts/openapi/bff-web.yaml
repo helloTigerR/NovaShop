@@ -1,0 +1,263 @@
+openapi: 3.1.0
+info:
+  title: NovaShop BFF-Web API
+  version: 1.0.0
+  description: |
+    面向 Web 前端的聚合与裁剪层。仅聚合，不承载领域逻辑。
+    前端所有请求经网关到达 BFF，BFF 并行调用下游服务（gRPC/REST）后裁剪返回。
+    本文件定义前端直接使用的聚合接口；下游服务的原子接口见各服务独立 OpenAPI。
+  contact:
+    name: NovaShop BFF Team
+servers:
+  - url: https://api.novashop.example.com/api/v1
+    description: 生产环境
+  - url: http://localhost:8080/api/v1
+    description: 本地开发
+tags:
+  - name: Home
+    description: 首页聚合
+  - name: Product
+    description: 商品（聚合 catalog + inventory）
+  - name: Cart
+    description: 购物车（聚合 cart + catalog 价格）
+  - name: Checkout
+    description: 下单结算（聚合 cart + order + inventory）
+  - name: Order
+    description: 订单（聚合 order + payment）
+paths:
+  # -----------------------------------------------------------------
+  # 首页
+  # -----------------------------------------------------------------
+  /home:
+    get:
+      tags: [Home]
+      summary: 首页聚合数据
+      description: |
+        并行调用：类目树、Banner、热门商品、推荐商品。任一非关键依赖失败则降级为空。
+      operationId: getHome
+      security: []
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          categories:
+                            type: array
+                            items: { $ref: "./catalog.yaml#/components/schemas/CategoryNode" }
+                          banners:
+                            type: array
+                            items:
+                              type: object
+                              properties:
+                                imageUrl: { type: string, format: uri }
+                                link: { type: string }
+                          hotProducts:
+                            type: array
+                            items: { $ref: "./catalog.yaml#/components/schemas/ProductSummary" }
+                        additionalProperties: false
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+  # -----------------------------------------------------------------
+  # 商品详情（聚合 catalog + 库存可售数）
+  # -----------------------------------------------------------------
+  /products/{productId}:
+    get:
+      tags: [Product]
+      summary: 商品详情（含库存可售数）
+      description: |
+        聚合 catalog 商品详情 + inventory 可售库存。库存查询失败降级为"有货"标记，
+        不阻塞详情展示。
+      operationId: getProductDetail
+      security: []
+      parameters:
+        - name: productId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: "./catalog.yaml#/components/schemas/ProductDetail"
+                          - type: object
+                            properties:
+                              stock:
+                                type: object
+                                description: 各 SKU 可售库存。
+                                additionalProperties:
+                                  type: integer
+                                example:
+                                  "10001-1": 150
+                        additionalProperties: false
+        "404": { $ref: "./_common.yaml#/components/responses/NotFound" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+  # -----------------------------------------------------------------
+  # 购物车（聚合 cart 条目 + catalog 实时价格 + inventory 可售）
+  # -----------------------------------------------------------------
+  /cart:
+    get:
+      tags: [Cart]
+      summary: 购物车（含实时价格与可售状态）
+      description: 聚合 cart 条目，补全 catalog 实时价格与 inventory 可售数，标记失效条目。
+      operationId: getCartAggregated
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/CartAggregatedView" }
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+  # -----------------------------------------------------------------
+  # 结算页（聚合购物车选中项 + 地址 + 可用优惠券 + 运费试算）
+  # -----------------------------------------------------------------
+  /checkout:
+    get:
+      tags: [Checkout]
+      summary: 结算页预览
+      description: 聚合选中购物车条目、默认地址、优惠券列表、运费试算，不下单。
+      operationId: getCheckoutPreview
+      security:
+        - bearerAuth: []
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data: { $ref: "#/components/schemas/CheckoutPreview" }
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+  # -----------------------------------------------------------------
+  # 订单详情（聚合 order + payment 状态）
+  # -----------------------------------------------------------------
+  /orders/{orderId}:
+    get:
+      tags: [Order]
+      summary: 订单详情（含支付状态）
+      description: 聚合 order 订单详情 + payment 最新支付单状态。
+      operationId: getOrderDetailAggregated
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: 成功
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "./_common.yaml#/components/schemas/SingleResponse"
+                  - type: object
+                    properties:
+                      data:
+                        allOf:
+                          - $ref: "./order.yaml#/components/schemas/OrderDetail"
+                          - type: object
+                            properties:
+                              payment:
+                                $ref: "./payment.yaml#/components/schemas/PaymentView"
+                        additionalProperties: false
+        "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
+        "403": { $ref: "./_common.yaml#/components/responses/Forbidden" }
+        "404": { $ref: "./_common.yaml#/components/responses/NotFound" }
+        "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      $ref: "./_common.yaml#/components/securitySchemes/bearerAuth"
+  schemas:
+    CartAggregatedItem:
+      allOf:
+        - $ref: "./cart.yaml#/components/schemas/CartItem"
+        - type: object
+          properties:
+            availableStock:
+              type: integer
+              description: 可售库存，用于前端展示与数量上限。
+              example: 150
+            invalid:
+              type: boolean
+              description: 商品下架或库存不足时为 true。
+              example: false
+          additionalProperties: false
+
+    CartAggregatedView:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/CartAggregatedItem" }
+        totalSelectedAmount:
+          type: integer
+          format: int64
+        totalSelectedCount:
+          type: integer
+      additionalProperties: false
+
+    CheckoutPreview:
+      type: object
+      required: [items, address, payableAmount]
+      properties:
+        items:
+          type: array
+          items: { $ref: "./cart.yaml#/components/schemas/CartItem" }
+        address:
+          $ref: "./_common.yaml#/components/schemas/Address"
+        coupon:
+          type:
+            - object
+            - "null"
+          properties:
+            couponId: { type: string }
+            discountAmount: { type: integer, format: int64 }
+        freightAmount:
+          type: integer
+          format: int64
+          description: 运费（分）。
+          example: 0
+        totalAmount:
+          type: integer
+          format: int64
+        payableAmount:
+          type: integer
+          format: int64
+        currency:
+          $ref: "./_common.yaml#/components/schemas/Currency"
+      additionalProperties: false
