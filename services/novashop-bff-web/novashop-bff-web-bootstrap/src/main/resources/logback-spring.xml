@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  日志配置：JSON 格式 + requestId/traceId 透传（Loki 采集）。
+  本地 profile 用控制台彩色输出，docker profile 用 JSON。
+-->
+<configuration>
+    <springProperty scope="context" name="appName" source="spring.application.name" defaultValue="novashop"/>
+    <springProperty scope="context" name="profile" source="spring.profiles.active" defaultValue="local"/>
+
+    <!-- 本地：人类可读 -->
+    <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder>
+            <pattern>%d{HH:mm:ss.SSS} [%thread] %-5level [%X{requestId:-}] %logger{36} - %msg%n</pattern>
+        </encoder>
+    </appender>
+
+    <!-- Docker：JSON 输出，供 Loki 采集 -->
+    <appender name="JSON" class="ch.qos.logback.core.ConsoleAppender">
+        <encoder class="net.logstash.logback.encoder.LogstashEncoder">
+            <includeMdcKeyName>requestId</includeMdcKeyName>
+            <includeMdcKeyName>traceId</includeMdcKeyName>
+            <includeMdcKeyName>spanId</includeMdcKeyName>
+            <fieldNames>
+                <timestamp>@timestamp</timestamp>
+            </fieldNames>
+            <customFields>{"app":"${appName}"}</customFields>
+        </encoder>
+    </appender>
+
+    <springProfile name="local">
+        <root level="INFO">
+            <appender-ref ref="CONSOLE"/>
+        </root>
+        <logger name="com.novashop" level="DEBUG"/>
+    </springProfile>
+
+    <springProfile name="docker">
+        <root level="INFO">
+            <appender-ref ref="JSON"/>
+        </root>
+        <logger name="com.novashop" level="INFO"/>
+    </springProfile>
+</configuration>

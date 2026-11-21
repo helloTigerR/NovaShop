@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <parent>
+        <groupId>com.novashop</groupId>
+        <artifactId>novashop-bff-web</artifactId>
+        <version>1.0.0-SNAPSHOT</version>
+    </parent>
+    <artifactId>novashop-bff-web-infrastructure</artifactId>
+    <name>novashop-bff-web-infrastructure</name>
+    <description>Web 聚合层（BFF） - 基础设施层：下游服务客户端 stub、防腐层</description>
+
+    <dependencies>
+        <dependency>
+            <groupId>com.novashop</groupId>
+            <artifactId>novashop-bff-web-domain</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.novashop</groupId>
+            <artifactId>novashop-common</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.projectlombok</groupId>
+            <artifactId>lombok</artifactId>
+            <scope>provided</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework</groupId>
+            <artifactId>spring-context</artifactId>
+        </dependency>
+    </dependencies>
+</project>

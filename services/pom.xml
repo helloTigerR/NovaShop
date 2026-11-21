@@ -22,6 +22,14 @@
     <modules>
         <module>novashop-common</module>
         <module>novashop-order</module>
+        <module>novashop-identity</module>
+        <module>novashop-catalog</module>
+        <module>novashop-search</module>
+        <module>novashop-cart</module>
+        <module>novashop-inventory</module>
+        <module>novashop-payment</module>
+        <module>novashop-notification</module>
+        <module>novashop-bff-web</module>
     </modules>
 
     <properties>
