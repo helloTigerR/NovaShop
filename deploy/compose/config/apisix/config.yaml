@@ -1,0 +1,29 @@
+# =============================================================================
+# APISIX 主配置（dev standalone 模式）。
+# 路由由 config/apisix/apisix.yaml 静态定义，不依赖 etcd，启动更确定。
+# prod 切换为 config_provider: etcd（见 docs/04、docs/02）。
+# 健康检查：/apisix/status
+# =============================================================================
+apisix:
+  node_listen: 9080
+  enable_ipv6: false
+
+deployment:
+  role: traditional
+  role_traditional:
+    config_provider: yaml   # dev 静态路由；prod 改为 etcd
+  admin:
+    allow_admin:
+      - 127.0.0.1/0
+    admin_key:
+      - name: admin
+        key: edd1c9f034335f136f87ad84b625c8f1   # dev 默认 key，prod 必须更换
+
+nginx_config:
+  error_log_level: warn
+
+plugin_attr:
+  prometheus:
+    export_addr:
+      ip: "0.0.0.0"
+      port: 9091

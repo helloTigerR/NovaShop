@@ -1,0 +1,344 @@
+# =============================================================================
+# NovaShop Docker Compose — core profile（M2，docs/08 §4 / docs/11 §4）
+#
+# 用法（在仓库根目录）：
+#   make up MODE=compose PROFILE=core    # 启动并等待就绪
+#   make verify MODE=compose             # L1-L3 校验
+#   make down MODE=compose               # 停止（保留数据卷）
+#
+# 网络分层（docs/11 §4.2）：edge / app / data / obs
+# 仅 Nginx:80 映射宿主（docs/08 §4.2）；业务端口不暴露，verify 通过 docker exec 探测。
+# 业务服务骨架阶段依赖：postgres + redis + kafka + init（不依赖 nacos/apisix 启动）。
+# =============================================================================
+name: novashop-dev
+
+networks:
+  edge:
+  app:
+  data:
+  obs:
+
+volumes:
+  pg-data:
+  redis-data:
+  kafka-data:
+  nacos-data:
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "50m"
+    max-file: "3"
+
+# 业务服务公共锚点（docs/05 五模块服务同构）
+x-app-base: &app-base
+  profiles: ["core", "full"]
+  restart: unless-stopped
+  env_file: [.env]
+  environment:
+    SPRING_PROFILES_ACTIVE: docker
+    PG_HOST: postgres
+    REDIS_HOST: redis
+    KAFKA_BROKERS: kafka:9092
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    kafka: { condition: service_healthy }
+    init: { condition: service_completed_successfully }
+  networks: [app, data]
+  logging: *logging
+
+services:
+  # ============================ 存储层 ============================
+  postgres:
+    image: postgres:16.3
+    profiles: ["core", "full"]
+    environment:
+      POSTGRES_USER: ${PG_USER:-postgres}
+      POSTGRES_PASSWORD: ${PG_PASSWORD}
+      POSTGRES_DB: postgres
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${PG_USER:-postgres}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+    networks: [data]
+    deploy:
+      resources:
+        limits: { memory: 2g }
+    logging: *logging
+
+  redis:
+    image: redis:7.2-alpine
+    profiles: ["core", "full"]
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 20s
+    networks: [data]
+    deploy:
+      resources:
+        limits: { memory: 768m }
+    logging: *logging
+
+  kafka:
+    image: bitnami/kafka:3.7.0
+    profiles: ["core", "full"]
+    environment:
+      KAFKA_CFG_NODE_ID: 0
+      KAFKA_CFG_PROCESS_ROLES: controller,broker
+      KAFKA_CFG_CONTROLLER_QUORUM_VOTERS: 0@kafka:9093
+      KAFKA_CFG_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_CFG_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CFG_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CFG_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_CFG_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_CFG_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_CFG_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+    volumes:
+      - kafka-data:/bitnami/kafka
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions.sh --bootstrap-server localhost:9092 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 60s
+    networks: [data]
+    deploy:
+      resources:
+        limits: { memory: 2g }
+    logging: *logging
+
+  # ============================ 治理层 ============================
+  # Nacos dev 用内嵌 Derby（docs/11 §4.8），不依赖 PG schema；骨架服务无 nacos 客户端不注册。
+  nacos:
+    image: nacos/nacos-server:v2.3.2
+    profiles: ["core", "full"]
+    environment:
+      MODE: standalone
+      PREFER_HOST_MODE: hostname
+    volumes:
+      - nacos-data:/home/nacos/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:8848/nacos/v1/console/health/readiness || wget -qO- http://localhost:8848/nacos/v1/console/health/readiness || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 60s
+    networks: [app]
+    deploy:
+      resources:
+        limits: { memory: 1g }
+    logging: *logging
+
+  # APISIX standalone 静态路由（见 config/apisix/apisix.yaml）；prod 切换 etcd。
+  apisix:
+    image: apache/apisix:3.9.0-debian
+    profiles: ["core", "full"]
+    volumes:
+      - ./config/apisix/config.yaml:/usr/local/apisix/conf/config.yaml:ro
+      - ./config/apisix/apisix.yaml:/usr/local/apisix/conf/apisix.yaml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9080/apisix/status || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+    networks: [edge, app]
+    deploy:
+      resources:
+        limits: { memory: 512m }
+    logging: *logging
+
+  # ============================ 初始化 Job ============================
+  init:
+    build:
+      context: .
+      dockerfile: init/Dockerfile
+    profiles: ["core", "full"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      kafka: { condition: service_healthy }
+    environment:
+      PG_HOST: postgres
+      PG_USER: ${PG_USER:-postgres}
+      PGPASSWORD: ${PG_PASSWORD}
+      KAFKA_BROKERS: kafka:9092
+    restart: "no"
+    networks: [data]
+    logging: *logging
+
+  # ============================ 业务服务（9 个，docs/05 同构） ============================
+  bff-web:
+    <<: *app-base
+    build:
+      context: ../..
+      dockerfile: services/novashop-bff-web/Dockerfile
+    image: novashop/bff-web:${IMAGE_TAG:-1.0.0-local}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8080/actuator/health/readiness || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 60s
+    deploy:
+      resources:
+        limits: { memory: 512m }
+
+  order:
+    <<: *app-base
+    build:
+      context: ../..
+      dockerfile: services/novashop-order/Dockerfile
+    image: novashop/order:${IMAGE_TAG:-1.0.0-local}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8081/actuator/health/readiness || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 60s
+    deploy:
+      resources:
+        limits: { memory: 1g }
+
+  identity:
+    <<: *app-base
+    build:
+      context: ../..
+      dockerfile: services/novashop-identity/Dockerfile
+    image: novashop/identity:${IMAGE_TAG:-1.0.0-local}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8082/actuator/health/readiness || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 60s
+    deploy:
+      resources:
+        limits: { memory: 512m }
+
+  catalog:
+    <<: *app-base
+    build:
+      context: ../..
+      dockerfile: services/novashop-catalog/Dockerfile
+    image: novashop/catalog:${IMAGE_TAG:-1.0.0-local}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8083/actuator/health/readiness || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 60s
+    deploy:
+      resources:
+        limits: { memory: 768m }
+
+  search:
+    <<: *app-base
+    build:
+      context: ../..
+      dockerfile: services/novashop-search/Dockerfile
+    image: novashop/search:${IMAGE_TAG:-1.0.0-local}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8084/actuator/health/readiness || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 60s
+    deploy:
+      resources:
+        limits: { memory: 512m }
+
+  cart:
+    <<: *app-base
+    build:
+      context: ../..
+      dockerfile: services/novashop-cart/Dockerfile
+    image: novashop/cart:${IMAGE_TAG:-1.0.0-local}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8085/actuator/health/readiness || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 60s
+    deploy:
+      resources:
+        limits: { memory: 384m }
+
+  inventory:
+    <<: *app-base
+    build:
+      context: ../..
+      dockerfile: services/novashop-inventory/Dockerfile
+    image: novashop/inventory:${IMAGE_TAG:-1.0.0-local}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8086/actuator/health/readiness || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 60s
+    deploy:
+      resources:
+        limits: { memory: 512m }
+
+  payment:
+    <<: *app-base
+    build:
+      context: ../..
+      dockerfile: services/novashop-payment/Dockerfile
+    image: novashop/payment:${IMAGE_TAG:-1.0.0-local}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8087/actuator/health/readiness || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 60s
+    deploy:
+      resources:
+        limits: { memory: 512m }
+
+  notification:
+    <<: *app-base
+    build:
+      context: ../..
+      dockerfile: services/novashop-notification/Dockerfile
+    image: novashop/notification:${IMAGE_TAG:-1.0.0-local}
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:8088/actuator/health/readiness || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 60s
+    deploy:
+      resources:
+        limits: { memory: 384m }
+
+  # ============================ 接入层 ============================
+  nginx:
+    image: nginx:1.27-alpine
+    profiles: ["core", "full"]
+    depends_on:
+      apisix: { condition: service_healthy }
+    volumes:
+      - ./config/nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    ports:
+      - "80:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost/healthz || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 10s
+    networks: [edge]
+    deploy:
+      resources:
+        limits: { memory: 256m }
+    logging: *logging

@@ -1,0 +1,19 @@
+# =============================================================================
+# APISIX 静态路由（standalone 模式）。文件必须以 "#END" 结尾，APISIX 据此判定结束。
+# 骨架阶段：/api/v1/* 统一交给 bff-web 聚合层（docs/02 §5）。
+# prod 切换 etcd 后，路由由 admin API / 声明式配置管理。
+# =============================================================================
+routes:
+  - uri: /api/v1/*
+    name: bff-web-aggregate
+    upstream:
+      type: roundrobin
+      nodes:
+        "bff-web:8080": 1
+  - uri: /actuator/*
+    name: actuator-passthrough
+    upstream:
+      type: roundrobin
+      nodes:
+        "bff-web:8080": 1
+#END

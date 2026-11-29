@@ -1,0 +1,218 @@
+#!/usr/bin/env bash
+# =============================================================================
+# NovaShop 五级状态校验（docs/08 §6）。
+# 用法：bash scripts/verify.sh <MODE> <PROFILE>
+#
+# 骨架阶段真实可达范围（与用户确认的 M2 范围）：
+#   L1 编排状态   — 真实校验
+#   L2 进程与探针 — 真实校验
+#   L3 依赖连通   — 真实校验（PG / Redis / Kafka）
+#   L4 配置与安全 — SKIPPED：骨架无 Nacos 配置加载与 config-version，待垂直切片 + M4
+#   L5 业务可用   — SKIPPED：骨架无真实业务实现，登录→下单→支付链路未实现，待垂直切片
+# 任一级（L1-L3）失败即停止并输出诊断（docs/08 §6）。
+# 退出码：0 = L1-L3 全通过；30 = 校验失败。
+# =============================================================================
+set -uo pipefail
+
+MODE="${1:-compose}"
+PROFILE="${2:-core}"
+COMPOSE_FILE="deploy/compose/docker-compose.yml"
+DC="docker compose -f $COMPOSE_FILE --profile $PROFILE"
+
+# 加载 .env 以获取 PG_USER / PG_PASSWORD（仅用于校验脚本，不写入任何输出）
+ENV_FILE="deploy/compose/.env"
+if [ -f "$ENV_FILE" ]; then
+  set -a; . "$ENV_FILE"; set +a
+fi
+PG_USER="${PG_USER:-postgres}"
+
+mkdir -p logs
+TS=$(date +%Y%m%dT%H%M)
+LOG="logs/verify-${TS}.log"
+
+# 业务服务：name port 是否要求 db/redis 组件（bff-web 为聚合层无持久化）
+# 格式："name:port:need_components(1/0)"
+BUSINESS=(
+  "bff-web:8080:0"
+  "order:8081:1"
+  "identity:8082:1"
+  "catalog:8083:1"
+  "search:8084:1"
+  "cart:8085:1"
+  "inventory:8086:1"
+  "payment:8087:1"
+  "notification:8088:1"
+)
+EXPECTED_DBS=(identity catalog search cart inventory order payment notification bff-web nacos)
+EXPECTED_TOPICS=(
+  novashop.order.order.created.v1
+  novashop.order.order.paid.v1
+  novashop.order.order.closed.v1
+  novashop.payment.payment.succeeded.v1
+  novashop.inventory.stock.reserved.v1
+  novashop.catalog.product.changed.v1
+  novashop.catalog.product.changed.v1.dlq
+)
+HEALTHY_SERVICES=(bff-web order identity catalog search cart inventory payment notification \
+                  postgres redis kafka nacos apisix nginx)
+
+fail=0
+level_fail() { echo "  [FAIL] $1" >&2; fail=1; }
+level_pass() { echo "  [OK]   $1"; }
+
+run_level() {
+  local name="$1"; shift
+  echo "--- $name ---"
+  "$@"
+}
+
+# ---------------------------------------------------------------------------
+# L1 编排状态
+# ---------------------------------------------------------------------------
+l1() {
+  local out
+  out=$($DC ps --format json 2>/dev/null | python3 -c '
+import sys, json
+want = set("'"${HEALTHY_SERVICES[*]}"'".split())
+healthy=set(); running=set(); init_ok=False; present=set()
+for line in sys.stdin:
+    line=line.strip()
+    if not line: continue
+    try: o=json.loads(line)
+    except: continue
+    svc=o.get("Service"); present.add(svc)
+    if svc=="init":
+        if o.get("State")=="exited" and o.get("ExitCode")==0: init_ok=True
+        continue
+    if svc in want:
+        if o.get("State")=="running": running.add(svc)
+        if o.get("Health")=="healthy": healthy.add(svc)
+missing=[s for s in want if s not in present]
+not_running=[s for s in want if s in present and s not in running]
+not_healthy=[s for s in want if s in running and s not in healthy]
+print(f"present={len(present)} healthy={len(healthy)}/{len(want)} init={'ok' if init_ok else 'FAIL'}")
+print("missing="+(",".join(missing) if missing else "none"))
+print("not_running="+(",".join(not_running) if not_running else "none"))
+print("not_healthy="+(",".join(not_healthy) if not_healthy else "none"))
+print("PASS" if (not missing and not not_running and not not_healthy and init_ok) else "FAIL")
+')
+  local summary detail
+  summary=$(echo "$out" | sed -n '1p')
+  echo "  $summary"
+  if [ "$(echo "$out" | tail -1)" != "PASS" ]; then
+    echo "$out" | sed -n '2,4p' | sed 's/^/  /'
+    return 1
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# L2 进程与探针
+# ---------------------------------------------------------------------------
+l2() {
+  local up=0 total=${#BUSINESS[@]}
+  for entry in "${BUSINESS[@]}"; do
+    IFS=':' read -r name port needcomp <<< "$entry"
+    local body
+    body=$($DC exec -T "$name" wget -qO- "http://localhost:${port}/actuator/health/readiness" 2>/dev/null) || { level_fail "$name readiness 不可达"; continue; }
+    if ! echo "$body" | grep -q '"status":"UP"'; then
+      level_fail "$name readiness 非 UP: $body"; continue
+    fi
+    if [ "$needcomp" = "1" ]; then
+      local full comp
+      full=$($DC exec -T "$name" wget -qO- "http://localhost:${port}/actuator/health" 2>/dev/null) || { level_fail "$name health 不可达"; continue; }
+      comp=$(echo "$full" | python3 -c '
+import sys,json
+try:
+    o=json.load(sys.stdin)
+    c=o.get("components",{})
+    db=c.get("db",{}).get("status")
+    rd=c.get("redis",{}).get("status")
+    print(("db="+str(db)+" redis="+str(rd)))
+    print("PASS" if db=="UP" and rd=="UP" else "FAIL")
+except Exception as e:
+    print("parse-error: "+str(e)); print("FAIL")
+')
+      if [ "$(echo "$comp" | tail -1)" != "PASS" ]; then
+        level_fail "$name 组件异常: $(echo "$comp" | head -1)"; continue
+      fi
+    fi
+    up=$((up+1))
+  done
+  echo "  ${up}/${total} services UP"
+  [ "$up" -eq "$total" ]
+}
+
+# ---------------------------------------------------------------------------
+# L3 依赖连通
+# ---------------------------------------------------------------------------
+l3() {
+  # PG：10 库存在 + SELECT 1
+  local dbs ok_dbs=0
+  dbs=$($DC exec -T postgres psql -U "$PG_USER" -tAc "SELECT datname FROM pg_database WHERE datistemplate=false ORDER BY 1" 2>/dev/null) || { level_fail "PG 连接失败"; return 1; }
+  for db in "${EXPECTED_DBS[@]}"; do
+    echo "$dbs" | grep -qx "$db" && ok_dbs=$((ok_dbs+1)) || level_fail "PG 缺少库: $db"
+  done
+  local sel
+  sel=$($DC exec -T postgres psql -U "$PG_USER" -tAc "SELECT 1" 2>/dev/null) || { level_fail "PG SELECT 1 失败"; return 1; }
+  [ "$sel" = "1" ] || { level_fail "PG SELECT 1 异常: $sel"; return 1; }
+
+  # Redis：PING PONG
+  local rpong
+  rpong=$($DC exec -T redis redis-cli ping 2>/dev/null) || { level_fail "Redis 连接失败"; return 1; }
+  [ "$rpong" = "PONG" ] || { level_fail "Redis ping 异常: $rpong"; return 1; }
+
+  # Kafka：7 topic 存在
+  local topics ok_topics=0
+  topics=$($DC exec -T kafka kafka-topics.sh --bootstrap-server localhost:9092 --list 2>/dev/null) || { level_fail "Kafka 连接失败"; return 1; }
+  for t in "${EXPECTED_TOPICS[@]}"; do
+    echo "$topics" | grep -qx "$t" && ok_topics=$((ok_topics+1)) || level_fail "Kafka 缺少 topic: $t"
+  done
+
+  echo "  pg=${ok_dbs}/${#EXPECTED_DBS[@]} dbs, redis=PONG, kafka=${ok_topics}/${#EXPECTED_TOPICS[@]} topics"
+  [ "$ok_dbs" -eq "${#EXPECTED_DBS[@]}" ] && [ "$ok_topics" -eq "${#EXPECTED_TOPICS[@]}" ]
+}
+
+# ===========================================================================
+# 所有输出同时写入终端与日志文件。用 exec 重定向而非管道，保证 exit 语义不被
+# 子 shell 吞掉（docs/08 §3.1 要求失败退出码 30 能被 CI 捕获）。
+exec > >(tee -a "$LOG") 2>&1
+echo "NovaShop Verify Report   mode=${MODE}  profile=${PROFILE}   日志: ${LOG}"
+echo ""
+
+# L1
+echo "L1 编排状态"
+if l1; then echo "L1 编排状态        PASS"; else echo "L1 编排状态        FAIL"; fail=1; fi
+echo ""
+[ $fail -eq 1 ] && { echo "L1 失败即停止（docs/08 §6）"; exit 30; }
+
+# L2
+echo "L2 进程与探针"
+if l2; then echo "L2 进程与探针      PASS   $(echo "${BUSINESS[@]}" | wc -w | tr -d ' ')/$(echo "${BUSINESS[@]}" | wc -w | tr -d ' ') services UP"; else echo "L2 进程与探针      FAIL"; fail=1; fi
+echo ""
+[ $fail -eq 1 ] && { echo "L2 失败即停止（docs/08 §6）"; exit 30; }
+
+# L3
+echo "L3 依赖连通"
+if l3; then echo "L3 依赖连通        PASS"; else echo "L3 依赖连通        FAIL"; fail=1; fi
+echo ""
+[ $fail -eq 1 ] && { echo "L3 失败即停止（docs/08 §6）"; exit 30; }
+
+# L4 / L5（骨架阶段按约定 SKIPPED，诚实标注，不假装通过）
+echo "L4 配置与安全      SKIPPED"
+echo "  原因：骨架服务无 Nacos 配置加载与 config-version（docs/08 §6 L4）。"
+echo "        待：M1 续各服务垂直切片接入 Nacos 配置 + M4 密钥/网络策略校验后启用。"
+echo ""
+echo "L5 业务可用        SKIPPED"
+echo "  原因：骨架为内存仓储骨架，登录→加购→下单→支付链路未实现（docs/08 §6 L5、§7 TC-01..TC-15）。"
+echo "        待：各服务垂直切片真实实现（JPA/Kafka/gRPC/注册发现）后启用 L5 与 E2E。"
+echo ""
+
+if [ $fail -eq 0 ]; then
+  echo "RESULT: PASS (3/3 verified, 2 skipped by design — see reasons above)"
+  echo "报告: ${LOG}"
+  exit 0
+else
+  echo "RESULT: FAIL"
+  exit 30
+fi
