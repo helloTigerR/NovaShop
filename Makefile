@@ -9,7 +9,9 @@ CONFIRM ?= no
 WAIT_TIMEOUT ?= 600
 
 COMPOSE_FILE := deploy/compose/docker-compose.yml
-DC := docker compose -f $(COMPOSE_FILE) --profile $(PROFILE)
+COMPOSE_ENV  := deploy/compose/.env
+# 显式 --env-file，保证 ${PG_PASSWORD} 等插值不依赖当前工作目录（compose 默认按 CWD 找 .env）
+DC := docker compose --env-file $(COMPOSE_ENV) -f $(COMPOSE_FILE) --profile $(PROFILE)
 
 .PHONY: help bootstrap build up down reset verify e2e logs port-forward chaos check-env check-docker check-ports
 
@@ -31,9 +33,16 @@ check-docker:
 	@echo "[bootstrap] docker OK: $$(docker --version)"
 
 check-ports:
-	@for p in 80 5432 6379 9092 8848 9080 3000; do \
-	  if lsof -ti tcp:$$p >/dev/null 2>&1; then echo "[bootstrap] 端口 $$p 被占用，请释放后重试"; exit 10; fi; \
-	done; echo "[bootstrap] 端口 80/5432/6379/9092/8848/9080/3000 均空闲"
+	@# core/full profile 仅将 nginx:80 映射到宿主（docs/08 §4.2），PG/Redis/Kafka/Nacos/APISIX
+	@# 端口均在 compose 内网，不占用宿主端口；故只校验 80，避免本地 Redis/PG 误报阻塞。
+	@# 若 80 已被本项目 nginx 占用（重复 make up 场景），放行。
+	@if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^novashop-dev-nginx-1$$'; then \
+	  echo "[bootstrap] 端口 80 由本项目 nginx 占用（重启场景），跳过检查"; \
+	elif lsof -ti tcp:80 >/dev/null 2>&1; then \
+	  echo "[bootstrap] 端口 80 被其它进程占用，请释放后重试"; exit 10; \
+	else \
+	  echo "[bootstrap] 宿主端口 80 空闲"; \
+	fi
 
 check-env:
 	@test -f deploy/compose/.env || { echo "[env] 缺少 deploy/compose/.env，请先执行: cp deploy/compose/.env.example deploy/compose/.env 并填入密钥"; exit 10; }

@@ -1,23 +1,17 @@
 # =============================================================================
-# APISIX 主配置（dev standalone 模式）。
-# 路由由 config/apisix/apisix.yaml 静态定义，不依赖 etcd，启动更确定。
-# prod 切换为 config_provider: etcd（见 docs/04、docs/02）。
-# 健康检查：/apisix/status
+# APISIX 主配置（dev standalone 静态路由模式）。
+# APISIX 3.9 中 traditional 角色仅允许 etcd；静态 YAML 路由须用 data_plane 角色
+# （role_data_plane.config_provider: yaml），路由见 config/apisix/apisix.yaml。
+# prod 切换为 traditional + etcd（见 docs/04、docs/02）。
 # =============================================================================
 apisix:
   node_listen: 9080
   enable_ipv6: false
 
 deployment:
-  role: traditional
-  role_traditional:
-    config_provider: yaml   # dev 静态路由；prod 改为 etcd
-  admin:
-    allow_admin:
-      - 127.0.0.1/0
-    admin_key:
-      - name: admin
-        key: edd1c9f034335f136f87ad84b625c8f1   # dev 默认 key，prod 必须更换
+  role: data_plane
+  role_data_plane:
+    config_provider: yaml   # dev 静态路由；prod 改为 traditional + etcd
 
 nginx_config:
   error_log_level: warn

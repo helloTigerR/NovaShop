@@ -4,22 +4,12 @@
 FROM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /workspace
 
-# 先拷贝 POM 利用 Docker 层缓存
-COPY pom.xml ./
-COPY novashop-common/pom.xml ./novashop-common/pom.xml
-COPY novashop-order/pom.xml ./novashop-order/pom.xml
-COPY novashop-order/novashop-order-api/pom.xml ./novashop-order/novashop-order-api/pom.xml
-COPY novashop-order/novashop-order-domain/pom.xml ./novashop-order/novashop-order-domain/pom.xml
-COPY novashop-order/novashop-order-application/pom.xml ./novashop-order/novashop-order-application/pom.xml
-COPY novashop-order/novashop-order-infrastructure/pom.xml ./novashop-order/novashop-order-infrastructure/pom.xml
-COPY novashop-order/novashop-order-bootstrap/pom.xml ./novashop-order/novashop-order-bootstrap/pom.xml
-
-RUN mvn dependency:go-offline -B -q || true
-
-# 拷贝源码并构建
-COPY novashop-common ./novashop-common
-COPY novashop-order ./novashop-order
-RUN mvn clean package -DskipTests -pl novashop-order/novashop-order-bootstrap -am -B -q
+# 父 POM 聚合 9 个服务模块，缺少任一模块目录会导致 Maven 解析失败，
+# 故拷贝完整 services 上下文（.dockerignore 已排除 target/），
+# 再用 -pl ... -am 只构建目标服务及其依赖模块；m2 缓存跨镜像复用加速。
+COPY . .
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn -pl novashop-order/novashop-order-bootstrap -am -DskipTests -B -q clean package
 
 # 运行阶段
 FROM eclipse-temurin:21-jre-alpine

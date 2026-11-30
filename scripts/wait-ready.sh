@@ -9,7 +9,7 @@ set -uo pipefail
 PROFILE="${1:-core}"
 TIMEOUT="${2:-600}"
 COMPOSE_FILE="deploy/compose/docker-compose.yml"
-DC="docker compose -f $COMPOSE_FILE --profile $PROFILE"
+DC="docker compose --env-file deploy/compose/.env -f $COMPOSE_FILE --profile $PROFILE"
 
 # 需要 healthy 的常驻服务；init 为一次性 Job（单独判定 ExitCode）
 SERVICES=(bff-web order identity catalog search cart inventory payment notification \
@@ -19,8 +19,8 @@ deadline=$((SECONDS + TIMEOUT))
 last_report=0
 
 while [ $SECONDS -lt $deadline ]; do
-  # 拉取 compose 状态为 JSON（每行一个对象），用 python 汇总
-  state=$($DC ps --format json 2>/dev/null | python3 -c '
+  # 拉取 compose 状态为 JSON（需 -a 才能看到已退出的 init 一次性 Job）
+  state=$($DC ps -a --format json 2>/dev/null | python3 -c '
 import sys, json
 want = set("'"${SERVICES[*]}"'".split())
 healthy = set()

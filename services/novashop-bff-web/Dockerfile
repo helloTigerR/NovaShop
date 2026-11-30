@@ -4,22 +4,12 @@
 FROM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /workspace
 
-# 先拷贝 POM 利用 Docker 层缓存
-COPY pom.xml ./
-COPY novashop-common/pom.xml ./novashop-common/pom.xml
-COPY novashop-bff-web/pom.xml ./novashop-bff-web/pom.xml
-COPY novashop-bff-web/novashop-bff-web-api/pom.xml ./novashop-bff-web/novashop-bff-web-api/pom.xml
-COPY novashop-bff-web/novashop-bff-web-domain/pom.xml ./novashop-bff-web/novashop-bff-web-domain/pom.xml
-COPY novashop-bff-web/novashop-bff-web-application/pom.xml ./novashop-bff-web/novashop-bff-web-application/pom.xml
-COPY novashop-bff-web/novashop-bff-web-infrastructure/pom.xml ./novashop-bff-web/novashop-bff-web-infrastructure/pom.xml
-COPY novashop-bff-web/novashop-bff-web-bootstrap/pom.xml ./novashop-bff-web/novashop-bff-web-bootstrap/pom.xml
-
-RUN mvn dependency:go-offline -B -q || true
-
-# 拷贝源码并构建
-COPY novashop-common ./novashop-common
-COPY novashop-bff-web ./novashop-bff-web
-RUN mvn clean package -DskipTests -pl novashop-bff-web/novashop-bff-web-bootstrap -am -B -q
+# 父 POM 聚合 9 个服务模块，缺少任一模块目录会导致 Maven 解析失败，
+# 故拷贝完整 services 上下文（.dockerignore 已排除 target/），
+# 再用 -pl ... -am 只构建目标服务及其依赖模块；m2 缓存跨镜像复用加速。
+COPY . .
+RUN --mount=type=cache,target=/root/.m2 \
+    mvn -pl novashop-bff-web/novashop-bff-web-bootstrap -am -DskipTests -B -q clean package
 
 # 运行阶段
 FROM eclipse-temurin:21-jre-alpine

@@ -1,0 +1,6 @@
+# 构建上下文为 services/，排除本地产物与缓存，减小上下文体积、避免污染镜像层
+**/target
+**/.mvn/wrapper/*.jar
+.git
+.idea
+*.iml

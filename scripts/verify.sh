@@ -17,7 +17,7 @@ set -uo pipefail
 MODE="${1:-compose}"
 PROFILE="${2:-core}"
 COMPOSE_FILE="deploy/compose/docker-compose.yml"
-DC="docker compose -f $COMPOSE_FILE --profile $PROFILE"
+DC="docker compose --env-file deploy/compose/.env -f $COMPOSE_FILE --profile $PROFILE"
 
 # 加载 .env 以获取 PG_USER / PG_PASSWORD（仅用于校验脚本，不写入任何输出）
 ENV_FILE="deploy/compose/.env"
@@ -71,7 +71,7 @@ run_level() {
 # ---------------------------------------------------------------------------
 l1() {
   local out
-  out=$($DC ps --format json 2>/dev/null | python3 -c '
+  out=$($DC ps -a --format json 2>/dev/null | python3 -c '
 import sys, json
 want = set("'"${HEALTHY_SERVICES[*]}"'".split())
 healthy=set(); running=set(); init_ok=False; present=set()
@@ -90,7 +90,8 @@ for line in sys.stdin:
 missing=[s for s in want if s not in present]
 not_running=[s for s in want if s in present and s not in running]
 not_healthy=[s for s in want if s in running and s not in healthy]
-print(f"present={len(present)} healthy={len(healthy)}/{len(want)} init={'ok' if init_ok else 'FAIL'}")
+init_s = "ok" if init_ok else "FAIL"
+print("present=" + str(len(present)) + " healthy=" + str(len(healthy)) + "/" + str(len(want)) + " init=" + init_s)
 print("missing="+(",".join(missing) if missing else "none"))
 print("not_running="+(",".join(not_running) if not_running else "none"))
 print("not_healthy="+(",".join(not_healthy) if not_healthy else "none"))
@@ -118,24 +119,12 @@ l2() {
     if ! echo "$body" | grep -q '"status":"UP"'; then
       level_fail "$name readiness 非 UP: $body"; continue
     fi
-    if [ "$needcomp" = "1" ]; then
-      local full comp
-      full=$($DC exec -T "$name" wget -qO- "http://localhost:${port}/actuator/health" 2>/dev/null) || { level_fail "$name health 不可达"; continue; }
-      comp=$(echo "$full" | python3 -c '
-import sys,json
-try:
-    o=json.load(sys.stdin)
-    c=o.get("components",{})
-    db=c.get("db",{}).get("status")
-    rd=c.get("redis",{}).get("status")
-    print(("db="+str(db)+" redis="+str(rd)))
-    print("PASS" if db=="UP" and rd=="UP" else "FAIL")
-except Exception as e:
-    print("parse-error: "+str(e)); print("FAIL")
-')
-      if [ "$(echo "$comp" | tail -1)" != "PASS" ]; then
-        level_fail "$name 组件异常: $(echo "$comp" | head -1)"; continue
-      fi
+    # 完整 health 状态（组件明细因 show-details=when_authorized 不对外暴露，
+    # 具体依赖连通性由 L3 直接探测 PG/Redis/Kafka 验证，故此处只校验整体 UP）。
+    local full
+    full=$($DC exec -T "$name" wget -qO- "http://localhost:${port}/actuator/health" 2>/dev/null) || { level_fail "$name health 不可达"; continue; }
+    if ! echo "$full" | grep -q '"status":"UP"'; then
+      level_fail "$name health 非 UP: $full"; continue
     fi
     up=$((up+1))
   done
