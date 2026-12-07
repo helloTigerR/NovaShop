@@ -34,6 +34,18 @@ public class User {
         this.createdAt = createdAt;
     }
 
+    /** 从持久化记录还原聚合（不触发 ACTIVE 初始化语义）。 */
+    public static User reconstitute(String userId, String username, String phone, String passwordHash,
+                                    String nickname, String avatarUrl, UserStatus status, Instant createdAt) {
+        User user = new User(userId, username, phone, passwordHash, nickname, avatarUrl, createdAt);
+        user.status = status;
+        return user;
+    }
+
+    public boolean isActive() {
+        return this.status == UserStatus.ACTIVE;
+    }
+
     public void changeNickname(String nickname) {
         this.nickname = nickname;
     }

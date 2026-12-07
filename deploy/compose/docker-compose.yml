@@ -217,6 +217,16 @@ services:
       context: ../../services
       dockerfile: novashop-identity/Dockerfile
     image: novashop/identity:${IMAGE_TAG:-1.0.0-local}
+    environment:
+      # 覆盖 app-base，显式补齐 JWT 密钥（RS256）
+      SPRING_PROFILES_ACTIVE: docker
+      PG_HOST: postgres
+      PG_USER: ${PG_USER:-postgres}
+      PG_PASSWORD: ${PG_PASSWORD}
+      REDIS_HOST: redis
+      KAFKA_BROKERS: kafka:9092
+      JWT_PRIVATE_KEY: ${JWT_PRIVATE_KEY}
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8082/actuator/health/readiness || exit 1"]
       interval: 5s

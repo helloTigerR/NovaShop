@@ -8,7 +8,8 @@
 #   L2 进程与探针 — 真实校验
 #   L3 依赖连通   — 真实校验（PG / Redis / Kafka）
 #   L4 配置与安全 — SKIPPED：骨架无 Nacos 配置加载与 config-version，待垂直切片 + M4
-#   L5 业务可用   — SKIPPED：骨架无真实业务实现，登录→下单→支付链路未实现，待垂直切片
+#   L5 业务可用   — identity 垂直切片真实校验（登录 + RS256 JWT + users/me）；
+#                   其余服务仍为骨架，业务用例 TC-02..TC-15 未启用
 # 任一级（L1-L3）失败即停止并输出诊断（docs/08 §6）。
 # 退出码：0 = L1-L3 全通过；30 = 校验失败。
 # =============================================================================
@@ -192,13 +193,33 @@ echo "L4 配置与安全      SKIPPED"
 echo "  原因：骨架服务无 Nacos 配置加载与 config-version（docs/08 §6 L4）。"
 echo "        待：M1 续各服务垂直切片接入 Nacos 配置 + M4 密钥/网络策略校验后启用。"
 echo ""
-echo "L5 业务可用        SKIPPED"
-echo "  原因：骨架为内存仓储骨架，登录→加购→下单→支付链路未实现（docs/08 §6 L5、§7 TC-01..TC-15）。"
-echo "        待：各服务垂直切片真实实现（JPA/Kafka/gRPC/注册发现）后启用 L5 与 E2E。"
+# L5 业务可用：identity 垂直切片已落地，做真实登录 + 令牌校验；其余服务仍为骨架。
+echo "L5 业务可用"
+L5_BASE="${VERIFY_BASE_URL:-http://127.0.0.1}/api/v1"
+L5_LOGIN=$(curl -s --max-time 10 -X POST "$L5_BASE/auth/login" -H 'Content-Type: application/json' \
+  -d '{"principal":"zhangsan","password":"P@ssw0rd123"}' 2>/dev/null)
+L5_AT=$(python3 -c "import sys,json; print(json.load(sys.stdin)['data']['accessToken'])" 2>/dev/null <<<"$L5_LOGIN")
+if [ -n "$L5_AT" ]; then
+  L5_ME=$(curl -s --max-time 10 "$L5_BASE/users/me" -H "Authorization: Bearer $L5_AT" 2>/dev/null)
+  L5_USER=$(python3 -c "import sys,json; print(json.load(sys.stdin)['data']['username'])" 2>/dev/null <<<"$L5_ME")
+  L5_PHONE=$(python3 -c "import sys,json; print(json.load(sys.stdin)['data']['phone'])" 2>/dev/null <<<"$L5_ME")
+  if [ "$L5_USER" = "zhangsan" ]; then
+    echo "L5 业务可用        PASS   identity=登录+RS256 JWT+users/me (phone=$L5_PHONE)"
+    echo "  其余服务（catalog/search/cart/inventory/order/payment/notification/bff-web）仍为骨架，"
+    echo "  对应业务用例 TC-02..TC-15 未启用，详见 make e2e 输出。"
+  else
+    echo "L5 业务可用        FAIL   users/me 返回异常: $L5_ME"
+    fail=1
+  fi
+else
+  echo "L5 业务可用        FAIL   identity 登录失败: $L5_LOGIN"
+  echo "  诊断：docker compose --env-file deploy/compose/.env -f $COMPOSE_FILE logs --tail=80 identity"
+  fail=1
+fi
 echo ""
 
 if [ $fail -eq 0 ]; then
-  echo "RESULT: PASS (3/3 verified, 2 skipped by design — see reasons above)"
+  echo "RESULT: PASS (L1/L2/L3/L5 verified, L4 skipped by design — see reasons above)"
   echo "报告: ${LOG}"
   exit 0
 else

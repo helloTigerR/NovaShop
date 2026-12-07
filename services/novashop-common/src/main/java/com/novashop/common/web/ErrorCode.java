@@ -22,6 +22,8 @@ public enum ErrorCode {
     UNAUTHORIZED("IDN-2001", "令牌过期或签名无效", HttpStatus.UNAUTHORIZED),
     USER_ALREADY_EXISTS("IDN-2002", "用户名或手机号已被注册", HttpStatus.CONFLICT),
     INVALID_CREDENTIALS("IDN-2003", "账号或密码错误", HttpStatus.UNAUTHORIZED),
+    USER_NOT_FOUND("IDN-2004", "用户不存在", HttpStatus.NOT_FOUND),
+    USER_DISABLED("IDN-2005", "账号已被禁用", HttpStatus.FORBIDDEN),
 
     // ---- catalog CAT-3xxx ----
     PRODUCT_NOT_FOUND("CAT-3001", "商品不存在", HttpStatus.NOT_FOUND),

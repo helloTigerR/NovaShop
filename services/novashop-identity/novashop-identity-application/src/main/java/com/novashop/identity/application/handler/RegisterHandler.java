@@ -5,18 +5,22 @@ import com.novashop.common.time.ClockProvider;
 import com.novashop.common.web.ErrorCode;
 import com.novashop.common.web.exception.BusinessException;
 import com.novashop.identity.api.dto.TokenResponse;
-import com.novashop.identity.api.dto.UserView;
 import com.novashop.identity.application.command.RegisterCommand;
+import com.novashop.identity.application.port.UserEventPublisher;
+import com.novashop.identity.application.service.TokenPairFactory;
 import com.novashop.identity.domain.model.User;
 import com.novashop.identity.domain.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.dao.DataIntegrityViolationException;
+import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.annotation.Transactional;
 
 /**
- * 注册命令处理器。
+ * 注册命令处理器（docs/09 注册流程）。
  * <p>
- * 完整流程（docs/09）：唯一性校验 → 密码 BCrypt 哈希 → 落库 → 签发 RS256 JWT → 发 user.registered 事件。
- * 本骨架以 mock 哈希与 mock token 实现可启动链路。
+ * 唯一性预检 → BCrypt 哈希 → 落库 + Outbox 事件（同事务）→ 签发令牌对。
+ * 唯一索引兜底并发注册：捕获唯一约束冲突转为 409，而非 500。
  */
 @Component
 @RequiredArgsConstructor
@@ -25,8 +29,12 @@ public class RegisterHandler {
     private final UserRepository userRepository;
     private final SnowflakeIdGenerator idGenerator;
     private final ClockProvider clock;
+    private final PasswordEncoder passwordEncoder;
+    private final UserEventPublisher eventPublisher;
+    private final TokenPairFactory tokenPairFactory;
 
-    public UserView handle(RegisterCommand cmd) {
+    @Transactional
+    public TokenResponse handle(RegisterCommand cmd) {
         userRepository.findByUsername(cmd.getUsername()).ifPresent(u -> {
             throw new BusinessException(ErrorCode.USER_ALREADY_EXISTS, "用户名已被注册");
         });
@@ -34,29 +42,16 @@ public class RegisterHandler {
             throw new BusinessException(ErrorCode.USER_ALREADY_EXISTS, "手机号已被注册");
         });
 
-        String userId = idGenerator.nextIdString();
-        // 骨架：未真正哈希；完整实现用 BCryptPasswordEncoder
-        User user = new User(userId, cmd.getUsername(), cmd.getPhone(), "hash:" + cmd.getPassword(),
-                cmd.getNickname(), null, clock.now());
-        userRepository.save(user);
+        User user = new User(idGenerator.nextIdString(), cmd.getUsername(), cmd.getPhone(),
+                passwordEncoder.encode(cmd.getPassword()), cmd.getNickname(), null, clock.now());
+        try {
+            userRepository.save(user);
+            // 与落库同事务：任一失败整体回滚，杜绝"有用户无事件"
+            eventPublisher.publishUserRegistered(user);
+        } catch (DataIntegrityViolationException e) {
+            throw new BusinessException(ErrorCode.USER_ALREADY_EXISTS, "用户名或手机号已被注册");
+        }
 
-        return UserView.builder()
-                .userId(user.getUserId())
-                .username(user.getUsername())
-                .phone(user.getPhone())
-                .nickname(user.getNickname())
-                .avatarUrl(user.getAvatarUrl())
-                .createdAt(user.getCreatedAt())
-                .build();
-    }
-
-    public TokenResponse issueToken(String userId) {
-        // 骨架：返回 mock token；完整实现由 JwtTokenIssuer 签发 RS256 JWT
-        return TokenResponse.builder()
-                .accessToken("mock-access-" + userId)
-                .refreshToken("mock-refresh-" + userId)
-                .tokenType("Bearer")
-                .expiresIn(900)
-                .build();
+        return tokenPairFactory.issueFor(user);
     }
 }
