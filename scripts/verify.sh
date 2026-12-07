@@ -6,10 +6,10 @@
 # 骨架阶段真实可达范围（与用户确认的 M2 范围）：
 #   L1 编排状态   — 真实校验
 #   L2 进程与探针 — 真实校验
-#   L3 依赖连通   — 真实校验（PG / Redis / Kafka）
+#   L3 依赖连通   — 真实校验（PG / Redis / Kafka / OpenSearch）
 #   L4 配置与安全 — SKIPPED：骨架无 Nacos 配置加载与 config-version，待垂直切片 + M4
-#   L5 业务可用   — identity 垂直切片真实校验（登录 + RS256 JWT + users/me）；
-#                   其余服务仍为骨架，业务用例 TC-02..TC-15 未启用
+#   L5 业务可用   — identity / catalog / search 垂直切片真实校验；
+#                   其余服务仍为骨架，业务用例 TC-04..TC-15 未启用
 # 任一级（L1-L3）失败即停止并输出诊断（docs/08 §6）。
 # 退出码：0 = L1-L3 全通过；30 = 校验失败。
 # =============================================================================
@@ -20,12 +20,16 @@ PROFILE="${2:-core}"
 COMPOSE_FILE="deploy/compose/docker-compose.yml"
 DC="docker compose --env-file deploy/compose/.env -f $COMPOSE_FILE --profile $PROFILE"
 
-# 加载 .env 以获取 PG_USER / PG_PASSWORD（仅用于校验脚本，不写入任何输出）
+# 只读取 PG_USER；不要 source 整份 .env（其中 RSA 私钥/公钥为多行文本，不是 shell 脚本）
 ENV_FILE="deploy/compose/.env"
-if [ -f "$ENV_FILE" ]; then
-  set -a; . "$ENV_FILE"; set +a
-fi
 PG_USER="${PG_USER:-postgres}"
+if [ -f "$ENV_FILE" ]; then
+  while IFS='=' read -r key value; do
+    if [ "$key" = "PG_USER" ]; then
+      PG_USER="$value"
+    fi
+  done < "$ENV_FILE"
+fi
 
 mkdir -p logs
 TS=$(date +%Y%m%dT%H%M)
@@ -56,7 +60,7 @@ EXPECTED_TOPICS=(
   novashop.identity.user.registered.v1
 )
 HEALTHY_SERVICES=(bff-web order identity catalog search cart inventory payment notification \
-                  postgres redis kafka nacos apisix nginx)
+                  postgres redis kafka opensearch nacos apisix nginx)
 
 fail=0
 level_fail() { echo "  [FAIL] $1" >&2; fail=1; }
@@ -153,15 +157,26 @@ l3() {
   rpong=$($DC exec -T redis redis-cli ping 2>/dev/null) || { level_fail "Redis 连接失败"; return 1; }
   [ "$rpong" = "PONG" ] || { level_fail "Redis ping 异常: $rpong"; return 1; }
 
-  # Kafka：7 topic 存在
+  # Kafka：8 topic 存在
   local topics ok_topics=0
   topics=$($DC exec -T kafka kafka-topics.sh --bootstrap-server localhost:9092 --list 2>/dev/null) || { level_fail "Kafka 连接失败"; return 1; }
   for t in "${EXPECTED_TOPICS[@]}"; do
     echo "$topics" | grep -qx "$t" && ok_topics=$((ok_topics+1)) || level_fail "Kafka 缺少 topic: $t"
   done
 
-  echo "  pg=${ok_dbs}/${#EXPECTED_DBS[@]} dbs, redis=PONG, kafka=${ok_topics}/${#EXPECTED_TOPICS[@]} topics"
-  [ "$ok_dbs" -eq "${#EXPECTED_DBS[@]}" ] && [ "$ok_topics" -eq "${#EXPECTED_TOPICS[@]}" ]
+  # OpenSearch：集群可访问且非 red
+  local os_health os_status os_ok=0
+  os_health=$($DC exec -T opensearch curl -fsS "http://localhost:9200/_cluster/health" 2>/dev/null) \
+    || { level_fail "OpenSearch 连接失败"; return 1; }
+  os_status=$(python3 -c "import sys,json; print(json.load(sys.stdin)['status'])" 2>/dev/null <<<"$os_health")
+  if [ "$os_status" = "green" ] || [ "$os_status" = "yellow" ]; then
+    os_ok=1
+  else
+    level_fail "OpenSearch 集群状态异常: ${os_status:-unknown}"
+  fi
+
+  echo "  pg=${ok_dbs}/${#EXPECTED_DBS[@]} dbs, redis=PONG, kafka=${ok_topics}/${#EXPECTED_TOPICS[@]} topics, opensearch=${os_status:-unknown}"
+  [ "$ok_dbs" -eq "${#EXPECTED_DBS[@]}" ] && [ "$ok_topics" -eq "${#EXPECTED_TOPICS[@]}" ] && [ "$os_ok" -eq 1 ]
 }
 
 # ===========================================================================
@@ -226,10 +241,21 @@ else
   fail=1
 fi
 
+# --- search：种子商品已通过 Kafka 同步到 OpenSearch，真实检索非降级 ---
+L5_SEARCH=$(curl -s --max-time 10 -G "$L5_BASE/search" --data-urlencode "q=耳机" 2>/dev/null)
+L5_SEARCH_OK=$(python3 -c "import sys,json; d=json.load(sys.stdin); print(not d['degraded'] and any(i['productId']=='10001' for i in d['data']))" 2>/dev/null <<<"$L5_SEARCH")
+if [ "$L5_SEARCH_OK" = "True" ]; then
+  L5_PASSED+=("search=Kafka索引同步+OpenSearch检索")
+else
+  echo "  search FAIL: response=$L5_SEARCH"
+  echo "  诊断：docker compose --env-file deploy/compose/.env -f $COMPOSE_FILE logs --tail=80 search opensearch"
+  fail=1
+fi
+
 if [ ${#L5_PASSED[@]} -gt 0 ]; then
   echo "L5 业务可用        PASS   ${L5_PASSED[*]}"
-  echo "  其余服务（search/cart/inventory/order/payment/notification/bff-web）仍为骨架，"
-  echo "  对应用例 TC-03..TC-15 未启用，详见 make e2e 输出。"
+  echo "  其余服务（cart/inventory/order/payment/notification/bff-web）仍为骨架，"
+  echo "  对应用例 TC-04..TC-15 未启用，详见 make e2e 输出。"
 else
   echo "L5 业务可用        FAIL"
 fi

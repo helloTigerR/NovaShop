@@ -5,9 +5,10 @@
 # 当前进度：
 #   TC-01 用户登录   — 已实现（identity 垂直切片：JPA + BCrypt + RS256 JWT + Redis 令牌）
 #   TC-02 商品详情   — 已实现（catalog 垂直切片：JPA + Redis 缓存 + Outbox 事件 + 乐观锁）
-#   TC-03..TC-15     — NOT IMPLEMENTED，待对应服务垂直切片落地。
+#   TC-03 商品搜索   — 已实现（OpenSearch + Kafka 事件同步 + 外部版本号幂等）
+#   TC-04..TC-15     — NOT IMPLEMENTED，待对应服务垂直切片落地。
 #
-# 调用路径：宿主 → Nginx:80 → APISIX → identity:8082（真实用户路径，非直连容器）。
+# 调用路径：宿主 → Nginx:80 → APISIX → 业务服务（真实用户路径，非直连容器）。
 # 退出码：0 = 已实现用例全部通过；40 = 有用例失败（docs/08 §3.1）。
 # =============================================================================
 set -uo pipefail
@@ -15,6 +16,7 @@ set -uo pipefail
 MODE="${1:-compose}"
 PROFILE="${2:-core}"
 BASE="${E2E_BASE_URL:-http://127.0.0.1}/api/v1"
+DC="docker compose --env-file deploy/compose/.env -f deploy/compose/docker-compose.yml --profile $PROFILE"
 
 fail=0
 pass=0
@@ -24,6 +26,22 @@ bad()  { echo "  [FAIL] $1"; fail=$((fail + 1)); }
 
 # json_get <json> <python-expr-on-data>
 json_get() { python3 -c "import sys,json; d=json.load(sys.stdin); print($2)" 2>/dev/null <<<"$1"; }
+
+# 等待最终一致的检索结果；额外参数原样传给 curl（如 --data-urlencode）。
+wait_search() {
+  local keyword="$1" expression="$2"
+  shift 2
+  WAIT_BODY=""
+  for ((i=0; i<40; i++)); do
+    WAIT_BODY=$(curl -s --max-time 10 -G "$BASE/search" \
+      --data-urlencode "q=$keyword" "$@")
+    if [ "$(json_get "$WAIT_BODY" "$expression")" = "True" ]; then
+      return 0
+    fi
+    sleep 0.5
+  done
+  return 1
+}
 
 echo "NovaShop E2E  base=${BASE}"
 echo "==================================================================="
@@ -166,18 +184,165 @@ AFTERDEL=$(curl -s "$BASE/products/$NPID")
 
 echo ""
 echo "TC-02 结果：PASS=${pass}  FAIL=${fail}（累计，含 TC-01）"
+
 echo "==================================================================="
-echo "TC-03..TC-15: NOT IMPLEMENTED"
+echo "TC-03 商品搜索（search 垂直切片）"
+echo "-------------------------------------------------------------------"
+
+# --- 1. 种子索引：相关度命中、非降级、标题高亮 ---
+SEED_SEARCH=$(curl -s -G "$BASE/search" --data-urlencode "q=耳机")
+[ "$(json_get "$SEED_SEARCH" "any(i['productId']=='10001' for i in d['data'])")" = "True" ] \
+  && ok "种子商品经 catalog 事件同步并可检索" || bad "种子商品检索异常：$SEED_SEARCH"
+[ "$(json_get "$SEED_SEARCH" "d['degraded'] is False")" = "True" ] \
+  && ok "OpenSearch 正常返回（degraded=false）" || bad "检索意外降级：$SEED_SEARCH"
+[ "$(json_get "$SEED_SEARCH" "bool(d['data'] and d['data'][0].get('highlight',{}).get('title'))")" = "True" ] \
+  && ok "标题关键词高亮返回" || bad "高亮缺失：$SEED_SEARCH"
+
+SEED_FILTER=$(curl -s -G "$BASE/search" --data-urlencode "q=耳机" \
+  --data-urlencode "categoryId=20002" --data-urlencode "minPrice=9000" --data-urlencode "maxPrice=10000")
+[ "$(json_get "$SEED_FILTER" "d['total'] >= 1 and all(i['categoryId']=='20002' and 9000 <= i['priceAmount'] <= 10000 for i in d['data'])")" = "True" ] \
+  && ok "类目与价格过滤生效" || bad "过滤条件异常：$SEED_FILTER"
+
+# --- 2. 独立临时商品：避免历史数据影响排序与分页断言 ---
+SEARCH_KEYWORD="检索${SUFFIX}"
+SEARCH_OLD_TITLE="${SEARCH_KEYWORD}旧标题"
+SEARCH_NEW_TITLE="${SEARCH_KEYWORD}甲"
+SEARCH_OTHER_TITLE="${SEARCH_KEYWORD}乙"
+SPA=$(curl -s -X POST "$BASE/products" -H 'Content-Type: application/json' \
+  -d "{\"title\":\"${SEARCH_OLD_TITLE}\",\"categoryId\":\"20002\",\"skus\":[{\"attributes\":{},\"priceAmount\":20000}]}")
+SPB=$(curl -s -X POST "$BASE/products" -H 'Content-Type: application/json' \
+  -d "{\"title\":\"${SEARCH_OTHER_TITLE}\",\"categoryId\":\"20002\",\"skus\":[{\"attributes\":{},\"priceAmount\":10000}]}")
+SPIDA=$(json_get "$SPA" "d['data']['productId']")
+SPIDB=$(json_get "$SPB" "d['data']['productId']")
+[ -n "$SPIDA" ] && ok "检索临时商品 A 创建成功" || bad "临时商品 A 创建失败：$SPA"
+[ -n "$SPIDB" ] && ok "检索临时商品 B 创建成功" || bad "临时商品 B 创建失败：$SPB"
+
+if [ -z "$SPIDA" ] || [ -z "$SPIDB" ]; then
+  bad "临时商品未就绪，后续搜索链路未执行"
+else
+  if wait_search "$SEARCH_KEYWORD" "d['total'] == 2 and not d['degraded']"; then
+    ok "CREATE 事件已同步两个商品到 OpenSearch"
+  else
+    bad "CREATE 事件同步超时：$WAIT_BODY"
+  fi
+
+  # --- 3. 价格排序、分页与 searchAfter ---
+  PAGE1=$(curl -s -G "$BASE/search" --data-urlencode "q=$SEARCH_KEYWORD" \
+    --data-urlencode "sort=price_asc" --data-urlencode "from=0" --data-urlencode "size=1")
+  [ "$(json_get "$PAGE1" "d['data'][0]['productId']")" = "$SPIDB" ] \
+    && ok "price_asc 首先返回低价商品" || bad "价格升序异常：$PAGE1"
+  [ "$(json_get "$PAGE1" "d['total']==2 and d['totalPages']==2 and d['from']==0 and d['size']==1")" = "True" ] \
+    && ok "from/size/totalPages 分页计算正确" || bad "分页元数据异常：$PAGE1"
+  CURSOR=$(json_get "$PAGE1" "d['searchAfter']")
+  PAGE2=$(curl -s -G "$BASE/search" --data-urlencode "q=$SEARCH_KEYWORD" \
+    --data-urlencode "sort=price_asc" --data-urlencode "size=1" --data-urlencode "searchAfter=$CURSOR")
+  [ "$(json_get "$PAGE2" "d['data'][0]['productId']")" = "$SPIDA" ] \
+    && ok "searchAfter 返回下一页且不重复" || bad "searchAfter 异常：$PAGE2"
+  PRICE_DESC=$(curl -s -G "$BASE/search" --data-urlencode "q=$SEARCH_KEYWORD" \
+    --data-urlencode "sort=price_desc" --data-urlencode "size=2")
+  [ "$(json_get "$PRICE_DESC" "d['data'][0]['productId']")" = "$SPIDA" ] \
+    && ok "price_desc 首先返回高价商品" || bad "价格降序异常：$PRICE_DESC"
+  OTHER_CATEGORY=$(curl -s -G "$BASE/search" --data-urlencode "q=$SEARCH_KEYWORD" \
+    --data-urlencode "categoryId=20003")
+  [ "$(json_get "$OTHER_CATEGORY" "d['total']==0")" = "True" ] \
+    && ok "临时商品类目过滤正确排除" || bad "类目过滤异常：$OTHER_CATEGORY"
+  PRICE_FILTER=$(curl -s -G "$BASE/search" --data-urlencode "q=$SEARCH_KEYWORD" \
+    --data-urlencode "minPrice=15000" --data-urlencode "maxPrice=25000")
+  [ "$(json_get "$PRICE_FILTER" "d['total']==1 and d['data'][0]['productId']=='$SPIDA'")" = "True" ] \
+    && ok "临时商品价格区间过滤正确" || bad "价格过滤异常：$PRICE_FILTER"
+
+  # --- 4. UPDATE 事件与旧版本 Kafka 重投幂等 ---
+  SEARCH_UPDATE=$(curl -s -X PUT "$BASE/products/$SPIDA" -H 'Content-Type: application/json' \
+    -d "{\"title\":\"${SEARCH_NEW_TITLE}\",\"categoryId\":\"20002\",\"version\":1,\"skus\":[{\"attributes\":{},\"priceAmount\":30000}]}")
+  [ "$(json_get "$SEARCH_UPDATE" "d['data']['version']")" = "2" ] \
+    && ok "检索临时商品更新至 version=2" || bad "临时商品更新失败：$SEARCH_UPDATE"
+  if wait_search "$SEARCH_NEW_TITLE" "d['total']==1 and d['data'][0]['productId']=='$SPIDA' and d['data'][0]['priceAmount']==30000"; then
+    ok "UPDATE 事件同步新标题与价格"
+  else
+    bad "UPDATE 事件同步超时：$WAIT_BODY"
+  fi
+  OLD_AFTER_UPDATE=$(curl -s -G "$BASE/search" --data-urlencode "q=$SEARCH_OLD_TITLE")
+  [ "$(json_get "$OLD_AFTER_UPDATE" "d['total']==0")" = "True" ] \
+    && ok "更新后旧标题不再命中" || bad "旧标题仍可命中：$OLD_AFTER_UPDATE"
+
+  STALE=$(python3 -c 'import json,sys; print(json.dumps({"id":"e2e-stale-"+sys.argv[3],"data":{"productId":sys.argv[1],"changeType":"CREATED","title":sys.argv[2],"categoryId":"20002","minPriceAmount":20000,"salesCount":0,"status":"ON_SALE","version":1}},ensure_ascii=False))' \
+    "$SPIDA" "$SEARCH_OLD_TITLE" "$SUFFIX")
+  if printf '%s|%s\n' "$SPIDA" "$STALE" | $DC exec -T kafka kafka-console-producer.sh \
+      --bootstrap-server localhost:9092 --topic novashop.catalog.product.changed.v1 \
+      --property parse.key=true --property key.separator='|' >/dev/null 2>&1; then
+    STALE_REJECTED=0
+    for ((i=0; i<40; i++)); do
+      if $DC logs --since 10m search 2>/dev/null \
+          | grep -Fq "skip stale document: productId=${SPIDA} version=1"; then
+        STALE_REJECTED=1
+        break
+      fi
+      sleep 0.5
+    done
+    if [ "$STALE_REJECTED" -eq 1 ]; then
+      RAW_DOC=$($DC exec -T opensearch curl -fsS \
+        "http://localhost:9200/novashop-products/_doc/$SPIDA" 2>/dev/null)
+      if [ "$(json_get "$RAW_DOC" "d['_version']==2 and d['_source']['title']=='$SEARCH_NEW_TITLE' and d['_source']['priceAmount']==30000")" = "True" ]; then
+        ok "旧版本 Kafka 重投被外部版本号幂等拒绝"
+      else
+        bad "旧版本事件覆盖了新文档：$RAW_DOC"
+      fi
+    else
+      bad "未观察到旧版本事件幂等拒绝日志"
+    fi
+  else
+    bad "旧版本 Kafka 事件投递失败"
+  fi
+
+  NEWEST=$(curl -s -G "$BASE/search" --data-urlencode "q=$SEARCH_KEYWORD" \
+    --data-urlencode "sort=newest" --data-urlencode "size=2")
+  [ "$(json_get "$NEWEST" "d['data'][0]['productId']")" = "$SPIDA" ] \
+    && ok "newest 首先返回最近更新商品" || bad "上新排序异常：$NEWEST"
+  SALES=$(curl -s -G "$BASE/search" --data-urlencode "q=$SEARCH_KEYWORD" \
+    --data-urlencode "sort=sales_desc" --data-urlencode "size=2")
+  [ "$(json_get "$SALES" "len(d['data'])==2 and [i['productId'] for i in d['data']]==sorted([i['productId'] for i in d['data']],reverse=True)")" = "True" ] \
+    && ok "sales_desc 同销量时按 productId 稳定排序" || bad "销量排序异常：$SALES"
+
+  # --- 5. DELETE 事件清理索引 ---
+  DEL_SEARCH_A=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE/products/$SPIDA")
+  DEL_SEARCH_B=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE/products/$SPIDB")
+  if [ "$DEL_SEARCH_A" = "204" ] && [ "$DEL_SEARCH_B" = "204" ]; then
+    ok "临时商品删除请求成功"
+  else
+    bad "临时商品删除异常：A=${DEL_SEARCH_A} B=${DEL_SEARCH_B}"
+  fi
+  if wait_search "$SEARCH_KEYWORD" "d['total'] == 0"; then
+    ok "DELETE 事件已移除两个检索文档"
+  else
+    bad "DELETE 事件同步超时：$WAIT_BODY"
+  fi
+fi
+
+# --- 6. 参数边界 ---
+MISSING_Q=$(curl -s "$BASE/search")
+[ "$(json_get "$MISSING_Q" "d['code']")" = "COM-1001" ] \
+  && ok "缺少 q 返回 COM-1001" || bad "缺少 q 处理异常：$MISSING_Q"
+SEARCH_BLANK=$(curl -s -G "$BASE/search" --data-urlencode "q= ")
+[ "$(json_get "$SEARCH_BLANK" "d['code']")" = "COM-1001" ] \
+  && ok "空白 q 返回 COM-1001" || bad "空白 q 处理异常：$SEARCH_BLANK"
+DEEP_WINDOW=$(curl -s -G "$BASE/search" --data-urlencode "q=耳机" \
+  --data-urlencode "from=9999" --data-urlencode "size=2")
+[ "$(json_get "$DEEP_WINDOW" "d['code']")" = "COM-1001" ] \
+  && ok "from+size>10000 被拒绝并提示 searchAfter" || bad "深分页边界异常：$DEEP_WINDOW"
+
+echo ""
+echo "TC-03 结果：PASS=${pass}  FAIL=${fail}（累计，含 TC-01/TC-02）"
+echo "==================================================================="
+echo "TC-04..TC-15: NOT IMPLEMENTED"
 cat <<'EOF'
   待各服务垂直切片落地后实现：
-  - catalog 商品 CRUD + 缓存        → TC-02 / TC-14
-  - search CDC 同步 + 检索          → TC-03
   - cart Redis 增删改查             → TC-04
   - order 下单 Saga + 幂等          → TC-05 / TC-06 / TC-07
   - payment 回调验签 + 幂等         → TC-08 / TC-09
   - 限流 / 熔断                     → TC-10 / TC-11
   - notification 事件消费           → TC-12
   - OTel 全链路埋点                 → TC-13
+  - 缓存与一致性补充用例             → TC-14
   - Minikube 滚动发布               → TC-15（compose 模式不适用）
 EOF
 
@@ -185,5 +350,5 @@ if [ "$fail" -gt 0 ]; then
   echo "RESULT: FAIL"
   exit 40
 fi
-echo "RESULT: PASS (TC-01 identity + TC-02 catalog verified, TC-03..TC-15 not implemented)"
+echo "RESULT: PASS (TC-01 identity + TC-02 catalog + TC-03 search verified, TC-04..TC-15 not implemented)"
 exit 0

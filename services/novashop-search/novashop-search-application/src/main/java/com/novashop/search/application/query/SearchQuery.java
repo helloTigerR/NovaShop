@@ -8,6 +8,11 @@ import lombok.Data;
 @Builder
 public class SearchQuery {
     private String keyword;
-    private int page;
+    private String categoryId;
+    private Long minPrice;
+    private Long maxPrice;
+    private String sort;
+    private int from;
     private int size;
+    private String searchAfter;
 }

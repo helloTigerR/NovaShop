@@ -23,6 +23,7 @@ volumes:
   redis-data:
   kafka-data:
   nacos-data:
+  opensearch-data:
 
 x-logging: &logging
   driver: json-file
@@ -160,6 +161,42 @@ services:
         limits: { memory: 512m }
     logging: *logging
 
+  # ============================ 检索层（search 垂直切片） ============================
+  # OpenSearch 要求 vm.max_map_count >= 262144，colima VM 默认 65530。
+  # 用一次性特权容器在 VM 内设置，避免每次重建 VM 后手工执行（仅 dev，prod 由节点基线保证）。
+  opensearch-sysctl:
+    image: busybox:1.36
+    profiles: ["core", "full"]
+    command: ["sysctl", "-w", "vm.max_map_count=262144"]
+    privileged: true
+    restart: "no"
+    networks: [data]
+
+  opensearch:
+    image: opensearchproject/opensearch:2.15.0
+    profiles: ["core", "full"]
+    depends_on:
+      opensearch-sysctl: { condition: service_completed_successfully }
+    environment:
+      discovery.type: single-node
+      # dev 关闭安全插件，免去 TLS 证书与默认口令变更（prod 必须开启）
+      DISABLE_SECURITY_PLUGIN: "true"
+      DISABLE_INSTALL_DEMO_CONFIG: "true"
+      OPENSEARCH_JAVA_OPTS: "-Xms512m -Xmx512m"
+    volumes:
+      - opensearch-data:/usr/share/opensearch/data
+    networks: [data]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+      start_period: 90s
+    deploy:
+      resources:
+        limits: { memory: 1536m }
+    logging: *logging
+
   # ============================ 初始化 Job ============================
   init:
     build:
@@ -259,6 +296,19 @@ services:
       context: ../../services
       dockerfile: novashop-search/Dockerfile
     image: novashop/search:${IMAGE_TAG:-1.0.0-local}
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      kafka: { condition: service_healthy }
+      init: { condition: service_completed_successfully }
+      opensearch: { condition: service_healthy }
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      PG_HOST: postgres
+      REDIS_HOST: redis
+      KAFKA_BROKERS: kafka:9092
+      OPENSEARCH_HOST: opensearch
+      OPENSEARCH_PORT: 9200
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8084/actuator/health/readiness || exit 1"]
       interval: 5s

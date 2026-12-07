@@ -50,25 +50,25 @@ logging:
     org.springframework: WARN
 
 ---
-# docker profile：连接 Compose 中间件
+# docker profile：检索引擎 OpenSearch + 事件源 Kafka（本服务不使用关系库）
 spring:
   config:
     activate:
       on-profile: docker
-  datasource:
-    url: jdbc:postgresql://${PG_HOST:postgres}:5432/search
-    username: ${PG_USER:postgres}
-    password: ${PG_PASSWORD}
-    driver-class-name: org.postgresql.Driver
-  jpa:
-    hibernate:
-      ddl-auto: validate
-  data:
-    redis:
-      host: ${REDIS_HOST:redis}
-      port: 6379
   kafka:
     bootstrap-servers: ${KAFKA_BROKERS:kafka:9092}
+    consumer:
+      group-id: novashop-search
+      # earliest：新消费者组从头回放 product.changed 事件，据此建立初始索引，
+      # 无需独立的全量 reindex 接口（种子商品事件由 catalog 迁移写入 Outbox）。
+      auto-offset-reset: earliest
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
-      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
+
+novashop:
+  opensearch:
+    host: ${OPENSEARCH_HOST:opensearch}
+    port: ${OPENSEARCH_PORT:9200}

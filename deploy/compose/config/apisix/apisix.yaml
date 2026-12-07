@@ -35,6 +35,12 @@ routes:
       type: roundrobin
       nodes:
         "catalog:8083": 1
+  - uri: /api/v1/search
+    name: search-products
+    upstream:
+      type: roundrobin
+      nodes:
+        "search:8084": 1
   - uri: /api/v1/*
     name: bff-web-aggregate
     upstream:

@@ -26,20 +26,21 @@
             <artifactId>lombok</artifactId>
             <scope>provided</scope>
         </dependency>
-        <!-- 数据访问 -->
+        <!-- 实现应用层检索逻辑所需的领域模型与端口 -->
         <dependency>
-            <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-data-jpa</artifactId>
+            <groupId>com.novashop</groupId>
+            <artifactId>novashop-search-application</artifactId>
         </dependency>
-        <dependency>
-            <groupId>org.postgresql</groupId>
-            <artifactId>postgresql</artifactId>
-            <scope>runtime</scope>
-        </dependency>
-        <!-- 消息 -->
+        <!-- 检索存储为 OpenSearch（REST），本服务不使用关系库，故不引入 JPA/PG 驱动 -->
+        <!-- 消息：消费 catalog.product.changed.v1 同步索引 -->
         <dependency>
             <groupId>org.springframework.kafka</groupId>
             <artifactId>spring-kafka</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
         </dependency>
     </dependencies>
 </project>

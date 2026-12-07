@@ -13,7 +13,7 @@ DC="docker compose --env-file deploy/compose/.env -f $COMPOSE_FILE --profile $PR
 
 # 需要 healthy 的常驻服务；init 为一次性 Job（单独判定 ExitCode）
 SERVICES=(bff-web order identity catalog search cart inventory payment notification \
-          postgres redis kafka nacos apisix nginx)
+          postgres redis kafka opensearch nacos apisix nginx)
 
 deadline=$((SECONDS + TIMEOUT))
 last_report=0
