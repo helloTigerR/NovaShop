@@ -53,6 +53,7 @@ EXPECTED_TOPICS=(
   novashop.inventory.stock.reserved.v1
   novashop.catalog.product.changed.v1
   novashop.catalog.product.changed.v1.dlq
+  novashop.identity.user.registered.v1
 )
 HEALTHY_SERVICES=(bff-web order identity catalog search cart inventory payment notification \
                   postgres redis kafka nacos apisix nginx)

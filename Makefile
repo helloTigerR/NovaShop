@@ -36,9 +36,11 @@ check-ports:
 	@# core/full profile 仅将 nginx:80 映射到宿主（docs/08 §4.2），PG/Redis/Kafka/Nacos/APISIX
 	@# 端口均在 compose 内网，不占用宿主端口；故只校验 80，避免本地 Redis/PG 误报阻塞。
 	@# 若 80 已被本项目 nginx 占用（重复 make up 场景），放行。
+	@# 必须限定 -sTCP:LISTEN：否则本机进程到远程 80 的出站连接（如浏览器/IM 客户端）
+	@# 也会被 lsof 匹配，造成"端口被占用"误报。
 	@if docker ps --format '{{.Names}}' 2>/dev/null | grep -q '^novashop-dev-nginx-1$$'; then \
 	  echo "[bootstrap] 端口 80 由本项目 nginx 占用（重启场景），跳过检查"; \
-	elif lsof -ti tcp:80 >/dev/null 2>&1; then \
+	elif lsof -nP -iTCP:80 -sTCP:LISTEN >/dev/null 2>&1; then \
 	  echo "[bootstrap] 端口 80 被其它进程占用，请释放后重试"; exit 10; \
 	else \
 	  echo "[bootstrap] 宿主端口 80 空闲"; \
