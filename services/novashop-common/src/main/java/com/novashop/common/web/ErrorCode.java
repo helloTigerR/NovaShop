@@ -27,6 +27,7 @@ public enum ErrorCode {
 
     // ---- catalog CAT-3xxx ----
     PRODUCT_NOT_FOUND("CAT-3001", "商品不存在", HttpStatus.NOT_FOUND),
+    CATEGORY_NOT_FOUND("CAT-3002", "类目不存在", HttpStatus.BAD_REQUEST),
 
     // ---- inventory INV-4xxx ----
     STOCK_INSUFFICIENT("INV-4001", "库存不足", HttpStatus.CONFLICT),

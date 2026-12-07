@@ -13,6 +13,7 @@ public class CreateProductCommand {
     private String title;
     private String categoryId;
     private String description;
+    private List<String> coverUrls;
     private List<SkuSpec> skus;
 
     @Data

@@ -4,8 +4,8 @@
 #
 # 当前进度：
 #   TC-01 用户登录   — 已实现（identity 垂直切片：JPA + BCrypt + RS256 JWT + Redis 令牌）
-#                      并附带注册/刷新轮换/登出吊销等同一链路的真实断言。
-#   TC-02..TC-15     — NOT IMPLEMENTED，待对应服务垂直切片落地。
+#   TC-02 商品详情   — 已实现（catalog 垂直切片：JPA + Redis 缓存 + Outbox 事件 + 乐观锁）
+#   TC-03..TC-15     — NOT IMPLEMENTED，待对应服务垂直切片落地。
 #
 # 调用路径：宿主 → Nginx:80 → APISIX → identity:8082（真实用户路径，非直连容器）。
 # 退出码：0 = 已实现用例全部通过；40 = 有用例失败（docs/08 §3.1）。
@@ -102,8 +102,72 @@ fi
 
 echo ""
 echo "TC-01 结果：PASS=$pass  FAIL=$fail"
+
 echo "==================================================================="
-echo "TC-02..TC-15: NOT IMPLEMENTED"
+echo "TC-02 商品详情（catalog 垂直切片）"
+echo "-------------------------------------------------------------------"
+
+# --- 1. 详情：价格与库存字段完整 ---
+P1_HEADERS=$(curl -s -D- -o /tmp/e2e-p1.json "$BASE/products/10001")
+P1=$(cat /tmp/e2e-p1.json)
+[ "$(json_get "$P1" "d['data']['title']")" = "无线降噪耳机" ] && ok "详情返回正确商品" || bad "详情异常：$P1"
+[ "$(json_get "$P1" "d['data']['minPriceAmount']")" = "9950" ] && ok "minPriceAmount=9950（取最低 SKU 价）" || bad "最低价异常"
+[ "$(json_get "$P1" "len(d['data']['skus'])")" = "2" ] && ok "含 2 个 SKU" || bad "SKU 数量异常"
+
+# --- 2. 二次请求命中缓存 ---
+P1_CACHE=$(grep -i '^X-Cache:' <<<"$P1_HEADERS" | tr -d '\r' | awk '{print $2}')
+P2_HEADERS=$(curl -s -D- -o /dev/null "$BASE/products/10001")
+P2_CACHE=$(grep -i '^X-Cache:' <<<"$P2_HEADERS" | tr -d '\r' | awk '{print $2}')
+[ "$P2_CACHE" = "HIT" ] && ok "二次请求命中缓存（X-Cache: ${P1_CACHE}→${P2_CACHE}）" || bad "缓存未命中：${P1_CACHE}→${P2_CACHE}"
+
+# --- 3. 列表分页 ---
+LIST=$(curl -s "$BASE/products?page=1&size=1")
+[ "$(json_get "$LIST" "d['size']")" = "1" ] && ok "分页 size 生效" || bad "分页异常：$LIST"
+LIST_TOTAL=$(json_get "$LIST" "d['total']")
+if [ -n "$LIST_TOTAL" ] && [ "$LIST_TOTAL" -ge 2 ]; then
+  ok "列表返回种子商品（total=${LIST_TOTAL}）"
+else
+  bad "列表为空"
+fi
+[ "$(json_get "$LIST" "d['totalPages'] >= 2")" = "True" ] && ok "totalPages 计算正确" || bad "totalPages 异常"
+
+# --- 4. 过滤：类目与关键词 ---
+BYCAT=$(curl -s "$BASE/products?categoryId=20002")
+[ "$(json_get "$BYCAT" "all(i['categoryId']=='20002' for i in d['data'])")" = "True" ] && ok "类目过滤生效" || bad "类目过滤异常"
+BYKW=$(curl -s "$BASE/products?keyword=%E8%80%B3%E6%9C%BA")
+[ "$(json_get "$BYKW" "len(d['data']) >= 1")" = "True" ] && ok "标题关键词过滤生效" || bad "关键词过滤异常"
+
+# --- 5. 404 分支 ---
+NOTFOUND=$(curl -s "$BASE/products/99999999")
+[ "$(json_get "$NOTFOUND" "d['code']")" = "CAT-3001" ] && ok "不存在商品返回 CAT-3001" || bad "404 分支异常：$NOTFOUND"
+
+# --- 6. 类目树 ---
+TREE=$(curl -s "$BASE/categories")
+[ "$(json_get "$TREE" "len(d['data'][0]['children'])")" = "2" ] && ok "类目树正确组装父子层级" || bad "类目树异常：$TREE"
+
+# --- 7. 写链路：创建 → 乐观锁更新 → 版本冲突 → 删除 ---
+NEWPROD=$(curl -s -X POST "$BASE/products" -H 'Content-Type: application/json' \
+  -d "{\"title\":\"E2E测试商品${SUFFIX}\",\"categoryId\":\"20002\",\"skus\":[{\"attributes\":{\"color\":\"黑\"},\"priceAmount\":19900}]}")
+NPID=$(json_get "$NEWPROD" "d['data']['productId']")
+[ -n "$NPID" ] && ok "创建商品成功（ON_SALE）" || bad "创建商品失败：$NEWPROD"
+
+UPD=$(curl -s -X PUT "$BASE/products/$NPID" -H 'Content-Type: application/json' \
+  -d '{"title":"E2E更新","categoryId":"20002","version":1,"skus":[{"attributes":{},"priceAmount":17900}]}')
+[ "$(json_get "$UPD" "d['data']['version']")" = "2" ] && ok "乐观锁更新成功（version 1→2）" || bad "更新失败：$UPD"
+
+CONFLICT=$(curl -s -X PUT "$BASE/products/$NPID" -H 'Content-Type: application/json' \
+  -d '{"title":"冲突","categoryId":"20002","version":1,"skus":[{"attributes":{},"priceAmount":100}]}')
+[ "$(json_get "$CONFLICT" "d['code']")" = "COM-1004" ] && ok "过期版本被拒（COM-1004 乐观锁）" || bad "乐观锁未生效：$CONFLICT"
+
+DELCODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE/products/$NPID")
+[ "$DELCODE" = "204" ] && ok "删除返回 204" || bad "删除异常：HTTP $DELCODE"
+AFTERDEL=$(curl -s "$BASE/products/$NPID")
+[ "$(json_get "$AFTERDEL" "d['code']")" = "CAT-3001" ] && ok "软删后详情不可见" || bad "软删未生效：$AFTERDEL"
+
+echo ""
+echo "TC-02 结果：PASS=${pass}  FAIL=${fail}（累计，含 TC-01）"
+echo "==================================================================="
+echo "TC-03..TC-15: NOT IMPLEMENTED"
 cat <<'EOF'
   待各服务垂直切片落地后实现：
   - catalog 商品 CRUD + 缓存        → TC-02 / TC-14
@@ -121,5 +185,5 @@ if [ "$fail" -gt 0 ]; then
   echo "RESULT: FAIL"
   exit 40
 fi
-echo "RESULT: PASS (TC-01 verified, TC-02..TC-15 not implemented)"
+echo "RESULT: PASS (TC-01 identity + TC-02 catalog verified, TC-03..TC-15 not implemented)"
 exit 0

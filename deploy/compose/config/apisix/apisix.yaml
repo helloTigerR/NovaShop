@@ -17,6 +17,24 @@ routes:
       type: roundrobin
       nodes:
         "identity:8082": 1
+  - uri: /api/v1/products
+    name: catalog-products-collection
+    upstream:
+      type: roundrobin
+      nodes:
+        "catalog:8083": 1
+  - uri: /api/v1/products/*
+    name: catalog-products
+    upstream:
+      type: roundrobin
+      nodes:
+        "catalog:8083": 1
+  - uri: /api/v1/categories
+    name: catalog-categories
+    upstream:
+      type: roundrobin
+      nodes:
+        "catalog:8083": 1
   - uri: /api/v1/*
     name: bff-web-aggregate
     upstream:

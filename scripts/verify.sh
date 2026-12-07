@@ -194,28 +194,44 @@ echo "L4 配置与安全      SKIPPED"
 echo "  原因：骨架服务无 Nacos 配置加载与 config-version（docs/08 §6 L4）。"
 echo "        待：M1 续各服务垂直切片接入 Nacos 配置 + M4 密钥/网络策略校验后启用。"
 echo ""
-# L5 业务可用：identity 垂直切片已落地，做真实登录 + 令牌校验；其余服务仍为骨架。
+# L5 业务可用：已落地的垂直切片做真实校验（identity / catalog），其余服务仍为骨架。
 echo "L5 业务可用"
 L5_BASE="${VERIFY_BASE_URL:-http://127.0.0.1}/api/v1"
+L5_PASSED=()
+
+# --- identity：登录 + RS256 JWT + users/me ---
 L5_LOGIN=$(curl -s --max-time 10 -X POST "$L5_BASE/auth/login" -H 'Content-Type: application/json' \
   -d '{"principal":"zhangsan","password":"P@ssw0rd123"}' 2>/dev/null)
 L5_AT=$(python3 -c "import sys,json; print(json.load(sys.stdin)['data']['accessToken'])" 2>/dev/null <<<"$L5_LOGIN")
-if [ -n "$L5_AT" ]; then
-  L5_ME=$(curl -s --max-time 10 "$L5_BASE/users/me" -H "Authorization: Bearer $L5_AT" 2>/dev/null)
-  L5_USER=$(python3 -c "import sys,json; print(json.load(sys.stdin)['data']['username'])" 2>/dev/null <<<"$L5_ME")
-  L5_PHONE=$(python3 -c "import sys,json; print(json.load(sys.stdin)['data']['phone'])" 2>/dev/null <<<"$L5_ME")
-  if [ "$L5_USER" = "zhangsan" ]; then
-    echo "L5 业务可用        PASS   identity=登录+RS256 JWT+users/me (phone=$L5_PHONE)"
-    echo "  其余服务（catalog/search/cart/inventory/order/payment/notification/bff-web）仍为骨架，"
-    echo "  对应业务用例 TC-02..TC-15 未启用，详见 make e2e 输出。"
-  else
-    echo "L5 业务可用        FAIL   users/me 返回异常: $L5_ME"
-    fail=1
-  fi
+L5_ME=$(curl -s --max-time 10 "$L5_BASE/users/me" -H "Authorization: Bearer $L5_AT" 2>/dev/null)
+L5_USER=$(python3 -c "import sys,json; print(json.load(sys.stdin)['data']['username'])" 2>/dev/null <<<"$L5_ME")
+if [ "$L5_USER" = "zhangsan" ]; then
+  L5_PASSED+=("identity=登录+JWT+users/me")
 else
-  echo "L5 业务可用        FAIL   identity 登录失败: $L5_LOGIN"
+  echo "  identity FAIL: login=$L5_LOGIN me=$L5_ME"
   echo "  诊断：docker compose --env-file deploy/compose/.env -f $COMPOSE_FILE logs --tail=80 identity"
   fail=1
+fi
+
+# --- catalog：商品详情 + 二次请求缓存命中 ---
+CAT_HEADERS=$(curl -s -D- -o /tmp/verify-cat.json --max-time 10 "$L5_BASE/products/10001" 2>/dev/null)
+CAT_TITLE=$(python3 -c "import sys,json; print(json.load(sys.stdin)['data']['title'])" 2>/dev/null </tmp/verify-cat.json)
+CAT_CACHE=$(curl -s -D- -o /dev/null --max-time 10 "$L5_BASE/products/10001" 2>/dev/null \
+  | grep -i '^X-Cache:' | tr -d '\r' | awk '{print $2}')
+if [ "$CAT_TITLE" = "无线降噪耳机" ] && [ "$CAT_CACHE" = "HIT" ]; then
+  L5_PASSED+=("catalog=详情+缓存命中")
+else
+  echo "  catalog FAIL: title=$CAT_TITLE secondRequestCache=$CAT_CACHE"
+  echo "  诊断：docker compose --env-file deploy/compose/.env -f $COMPOSE_FILE logs --tail=80 catalog"
+  fail=1
+fi
+
+if [ ${#L5_PASSED[@]} -gt 0 ]; then
+  echo "L5 业务可用        PASS   ${L5_PASSED[*]}"
+  echo "  其余服务（search/cart/inventory/order/payment/notification/bff-web）仍为骨架，"
+  echo "  对应用例 TC-03..TC-15 未启用，详见 make e2e 输出。"
+else
+  echo "L5 业务可用        FAIL"
 fi
 echo ""
 

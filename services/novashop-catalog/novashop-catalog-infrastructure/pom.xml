@@ -17,6 +17,11 @@
             <groupId>com.novashop</groupId>
             <artifactId>novashop-catalog-domain</artifactId>
         </dependency>
+        <!-- 实现应用层端口（事件发布、缓存） -->
+        <dependency>
+            <groupId>com.novashop</groupId>
+            <artifactId>novashop-catalog-application</artifactId>
+        </dependency>
         <dependency>
             <groupId>com.novashop</groupId>
             <artifactId>novashop-common</artifactId>
@@ -40,6 +45,25 @@
         <dependency>
             <groupId>org.springframework.kafka</groupId>
             <artifactId>spring-kafka</artifactId>
+        </dependency>
+        <!-- 数据库迁移 -->
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-core</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.flywaydb</groupId>
+            <artifactId>flyway-database-postgresql</artifactId>
+        </dependency>
+        <!-- 商品详情缓存 -->
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
         </dependency>
     </dependencies>
 </project>
