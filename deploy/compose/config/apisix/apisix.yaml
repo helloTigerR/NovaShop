@@ -41,6 +41,12 @@ routes:
       type: roundrobin
       nodes:
         "search:8084": 1
+  - uri: /api/v1/cart/*
+    name: cart-items
+    upstream:
+      type: roundrobin
+      nodes:
+        "cart:8085": 1
   - uri: /api/v1/*
     name: bff-web-aggregate
     upstream:

@@ -10,4 +10,6 @@ public class AddCartItemCommand {
     private String userId;
     private String skuId;
     private int quantity;
+    private Boolean selected;
+    private String idempotencyKey;
 }

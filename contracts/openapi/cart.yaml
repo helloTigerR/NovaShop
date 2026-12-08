@@ -3,8 +3,8 @@ info:
   title: NovaShop Cart Service API
   version: 1.0.0
   description: |
-    购物车增删改查、选中。Redis 为主存储（Hash + ZSet），每小时异步落库备份。
-    错误码段：CRT-7000 ~ CRT-7999。
+    购物车增删改查、选中。Redis Hash + ZSet 为主存储，写入后 TTL 为 30 天。
+    商品名称、实时价格与金额由 bff-web 聚合；错误码段：CRT-7000 ~ CRT-7999。
   contact:
     name: NovaShop Cart Team
 servers:
@@ -39,13 +39,10 @@ paths:
                 data:
                   items:
                     - skuId: "10001-1"
-                      productId: "10001"
-                      skuName: "无线降噪耳机 黑色"
                       quantity: 2
                       selected: true
-                      unitPriceAmount: 9950
                       addedAt: "2026-11-17T08:00:00.000Z"
-                  totalSelectedAmount: 19900
+                  totalSelectedCount: 2
                 requestId: "01J8Z3K6Q9WQ3M2T7V0N5B4C1Y"
         "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
         "500": { $ref: "./_common.yaml#/components/responses/InternalServerError" }
@@ -224,29 +221,19 @@ components:
   schemas:
     CartItem:
       type: object
-      required: [skuId, productId, quantity, selected, unitPriceAmount]
+      required: [skuId, quantity, selected, addedAt]
       properties:
         skuId:
           type: string
           example: "10001-1"
-        productId:
-          type: string
-          example: "10001"
-        skuName:
-          type: string
-          example: "无线降噪耳机 黑色"
         quantity:
           type: integer
           minimum: 1
+          maximum: 999
           example: 2
         selected:
           type: boolean
           example: true
-        unitPriceAmount:
-          type: integer
-          format: int64
-          description: 实时价格（每次查询从 catalog 拉取，非快照）。
-          example: 9950
         addedAt:
           type: string
           format: date-time
@@ -254,18 +241,14 @@ components:
 
     CartView:
       type: object
-      required: [items]
+      required: [items, totalSelectedCount]
       properties:
         items:
           type: array
           items: { $ref: "#/components/schemas/CartItem" }
-        totalSelectedAmount:
-          type: integer
-          format: int64
-          description: 选中商品合计金额（分）。
-          example: 19900
         totalSelectedCount:
           type: integer
+          description: 所有选中条目的数量之和。
           example: 2
       additionalProperties: false
 

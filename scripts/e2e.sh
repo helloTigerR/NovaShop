@@ -6,7 +6,8 @@
 #   TC-01 用户登录   — 已实现（identity 垂直切片：JPA + BCrypt + RS256 JWT + Redis 令牌）
 #   TC-02 商品详情   — 已实现（catalog 垂直切片：JPA + Redis 缓存 + Outbox 事件 + 乐观锁）
 #   TC-03 商品搜索   — 已实现（OpenSearch + Kafka 事件同步 + 外部版本号幂等）
-#   TC-04..TC-15     — NOT IMPLEMENTED，待对应服务垂直切片落地。
+#   TC-04 购物车     — 已实现（Redis Hash/ZSet + TTL + JWT + 幂等）
+#   TC-05..TC-15     — NOT IMPLEMENTED，待对应服务垂直切片落地。
 #
 # 调用路径：宿主 → Nginx:80 → APISIX → 业务服务（真实用户路径，非直连容器）。
 # 退出码：0 = 已实现用例全部通过；40 = 有用例失败（docs/08 §3.1）。
@@ -332,11 +333,135 @@ DEEP_WINDOW=$(curl -s -G "$BASE/search" --data-urlencode "q=耳机" \
 
 echo ""
 echo "TC-03 结果：PASS=${pass}  FAIL=${fail}（累计，含 TC-01/TC-02）"
+
 echo "==================================================================="
-echo "TC-04..TC-15: NOT IMPLEMENTED"
+echo "TC-04 购物车（cart 垂直切片）"
+echo "-------------------------------------------------------------------"
+
+# 使用 TC-01 独立注册用户，避免读取或清理种子用户的既有购物车。
+CART_AT=$(json_get "$REG" "d['data']['accessToken']")
+CART_ME=$(curl -s "$BASE/users/me" -H "Authorization: Bearer $CART_AT")
+CART_USER=$(json_get "$CART_ME" "d['data']['userId']")
+CART_KEY="cart-e2e-${SUFFIX}-0000000001"
+CART_KEY_B="${CART_KEY}B"
+[ -n "$CART_AT" ] && [ -n "$CART_USER" ] && ok "独立购物车用户与 JWT 已就绪" || bad "缺少购物车测试身份"
+
+# --- 1. 无令牌与伪造身份头均被拒绝；服务端只信任 JWT sub ---
+CART_NOAUTH=$(curl -s "$BASE/cart/items")
+[ "$(json_get "$CART_NOAUTH" "d['code']")" = "IDN-2001" ] \
+  && ok "无令牌访问购物车返回 IDN-2001" || bad "无令牌处理异常：$CART_NOAUTH"
+CART_FORGED_CODE=$(curl -s -o /dev/null -w "%{http_code}" "$BASE/cart/items" -H 'X-User-Id: forged-user')
+[ "$CART_FORGED_CODE" = "401" ] && ok "伪造 X-User-Id 不能绕过鉴权" || bad "伪造身份头未被拒绝：HTTP $CART_FORGED_CODE"
+CART_MISSING_IDEM=$(curl -s -X PUT "$BASE/cart/items" -H "Authorization: Bearer $CART_AT" \
+  -H 'Content-Type: application/json' -d '{"skuId":"10001-1","quantity":2}')
+[ "$(json_get "$CART_MISSING_IDEM" "d['code']")" = "COM-1001" ] \
+  && ok "PUT 缺少 Idempotency-Key 返回 COM-1001" || bad "幂等键必填校验异常：$CART_MISSING_IDEM"
+
+# --- 2. 加购、首次结果重放与异请求冲突 ---
+CART_ADD=$(curl -s -X PUT "$BASE/cart/items" -H "Authorization: Bearer $CART_AT" \
+  -H 'X-User-Id: forged-user' -H "Idempotency-Key: $CART_KEY" -H 'Content-Type: application/json' \
+  -d '{"skuId":"10001-1","quantity":2}')
+[ "$(json_get "$CART_ADD" "d['data']['items'][0]['quantity']")" = "2" ] \
+  && ok "首次加购数量正确且忽略伪造身份头" || bad "首次加购异常：$CART_ADD"
+CART_ADDED_AT=$(json_get "$CART_ADD" "d['data']['items'][0]['addedAt']")
+CART_REPLAY=$(curl -s -X PUT "$BASE/cart/items" -H "Authorization: Bearer $CART_AT" \
+  -H "Idempotency-Key: $CART_KEY" -H 'Content-Type: application/json' \
+  -d '{"skuId":"10001-1","quantity":2}')
+[ "$(json_get "$CART_REPLAY" "d['data']['items'][0]['quantity']")" = "2" ] \
+  && [ "$(json_get "$CART_REPLAY" "d['data']['items'][0]['addedAt']")" = "$CART_ADDED_AT" ] \
+  && ok "同键同请求返回首次 CartView，不重复累加" || bad "幂等重放异常：$CART_REPLAY"
+CART_CONFLICT=$(curl -s -X PUT "$BASE/cart/items" -H "Authorization: Bearer $CART_AT" \
+  -H "Idempotency-Key: $CART_KEY" -H 'Content-Type: application/json' \
+  -d '{"skuId":"10001-1","quantity":3}')
+[ "$(json_get "$CART_CONFLICT" "d['code']")" = "COM-1001" ] \
+  && ok "同键异请求返回 COM-1001" || bad "幂等冲突处理异常：$CART_CONFLICT"
+CART_AFTER_CONFLICT=$(curl -s "$BASE/cart/items" -H "Authorization: Bearer $CART_AT")
+[ "$(json_get "$CART_AFTER_CONFLICT" "d['data']['items'][0]['quantity']")" = "2" ] \
+  && ok "幂等冲突未修改购物车数量" || bad "冲突请求产生副作用：$CART_AFTER_CONFLICT"
+
+CART_ADD_B=$(curl -s -X PUT "$BASE/cart/items" -H "Authorization: Bearer $CART_AT" \
+  -H "Idempotency-Key: $CART_KEY_B" -H 'Content-Type: application/json' \
+  -d '{"skuId":"10002-1","quantity":1,"selected":false}')
+[ "$(json_get "$CART_ADD_B" "len(d['data']['items'])")" = "2" ] \
+  && [ "$(json_get "$CART_ADD_B" "d['data']['totalSelectedCount']")" = "2" ] \
+  && ok "新 SKU 加购与未选中汇总正确" || bad "第二条目加购异常：$CART_ADD_B"
+
+# --- 3. 直接检查 Redis Hash JSON 与两个业务键 TTL ---
+CART_HASH=$($DC exec -T redis redis-cli --raw HGET "ns:dev:cart:items:$CART_USER" "10001-1" 2>/dev/null)
+[ "$(json_get "$CART_HASH" "d['qty']")" = "2" ] \
+  && [ "$(json_get "$CART_HASH" "d['selected']")" = "True" ] \
+  && [ -n "$(json_get "$CART_HASH" "d['addedAt']")" ] \
+  && ok "Redis Hash 保存 qty/selected/addedAt JSON" || bad "Redis Hash 数据异常：$CART_HASH"
+CART_ITEMS_TTL=$($DC exec -T redis redis-cli --raw TTL "ns:dev:cart:items:$CART_USER" 2>/dev/null)
+CART_RECENT_TTL=$($DC exec -T redis redis-cli --raw TTL "ns:dev:cart:recent:$CART_USER" 2>/dev/null)
+if [[ "$CART_ITEMS_TTL" =~ ^[0-9]+$ ]] && [[ "$CART_RECENT_TTL" =~ ^[0-9]+$ ]] \
+    && [ "$CART_ITEMS_TTL" -gt 0 ] && [ "$CART_ITEMS_TTL" -le 2592000 ] \
+    && [ "$CART_RECENT_TTL" -gt 0 ] && [ "$CART_RECENT_TTL" -le 2592000 ]; then
+  ok "items/recent 均设置 30 天 TTL（${CART_ITEMS_TTL}/${CART_RECENT_TTL} 秒）"
+else
+  bad "Redis TTL 异常：items=${CART_ITEMS_TTL} recent=${CART_RECENT_TTL}"
+fi
+
+# --- 4. PATCH、空 PATCH、批量选择与参数错误 ---
+CART_PATCH=$(curl -s -X PATCH "$BASE/cart/items/10002-1" -H "Authorization: Bearer $CART_AT" \
+  -H 'Content-Type: application/json' -d '{"quantity":3,"selected":true}')
+[ "$(json_get "$CART_PATCH" "d['data']['totalSelectedCount']")" = "5" ] \
+  && ok "PATCH 同时更新数量与选中状态" || bad "PATCH 异常：$CART_PATCH"
+CART_EMPTY_PATCH=$(curl -s -X PATCH "$BASE/cart/items/10002-1" -H "Authorization: Bearer $CART_AT" \
+  -H 'Content-Type: application/json' -d '{}')
+[ "$(json_get "$CART_EMPTY_PATCH" "d['data']['totalSelectedCount']")" = "5" ] \
+  && ok "空 PATCH 无副作用成功" || bad "空 PATCH 异常：$CART_EMPTY_PATCH"
+CART_PATCH_404=$(curl -s -X PATCH "$BASE/cart/items/not-exists" -H "Authorization: Bearer $CART_AT" \
+  -H 'Content-Type: application/json' -d '{"quantity":1}')
+[ "$(json_get "$CART_PATCH_404" "d['code']")" = "CRT-7002" ] \
+  && ok "PATCH 不存在条目返回 CRT-7002" || bad "条目不存在处理异常：$CART_PATCH_404"
+CART_PATCH_400=$(curl -s -X PATCH "$BASE/cart/items/10002-1" -H "Authorization: Bearer $CART_AT" \
+  -H 'Content-Type: application/json' -d '{"quantity":1000}')
+[ "$(json_get "$CART_PATCH_400" "d['code']")" = "COM-1001" ] \
+  && ok "数量超过 999 返回 COM-1001" || bad "数量边界处理异常：$CART_PATCH_400"
+
+CART_SELECT_ONE=$(curl -s -X POST "$BASE/cart/items/select" -H "Authorization: Bearer $CART_AT" \
+  -H 'Content-Type: application/json' -d '{"skuIds":["10001-1","10001-1","missing"],"selected":false}')
+[ "$(json_get "$CART_SELECT_ONE" "d['data']['totalSelectedCount']")" = "3" ] \
+  && ok "批量选择去重并忽略不存在 SKU" || bad "指定 SKU 批选异常：$CART_SELECT_ONE"
+CART_SELECT_ALL=$(curl -s -X POST "$BASE/cart/items/select" -H "Authorization: Bearer $CART_AT" \
+  -H 'Content-Type: application/json' -d '{"skuIds":[],"selected":true}')
+[ "$(json_get "$CART_SELECT_ALL" "d['data']['totalSelectedCount']")" = "5" ] \
+  && ok "空 skuIds 表示全部选中" || bad "全选处理异常：$CART_SELECT_ALL"
+
+# --- 5. 单删/清空幂等，空车删除业务键，旧吊销令牌同样拒绝 ---
+CART_DEL_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE/cart/items/10002-1" \
+  -H "Authorization: Bearer $CART_AT")
+CART_DEL_AGAIN=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE/cart/items/10002-1" \
+  -H "Authorization: Bearer $CART_AT")
+[ "$CART_DEL_CODE" = "204" ] && [ "$CART_DEL_AGAIN" = "204" ] \
+  && ok "单条目删除幂等并返回 204" || bad "单删异常：${CART_DEL_CODE}/${CART_DEL_AGAIN}"
+CART_AFTER_DEL=$(curl -s "$BASE/cart/items" -H "Authorization: Bearer $CART_AT")
+[ "$(json_get "$CART_AFTER_DEL" "len(d['data']['items'])")" = "1" ] \
+  && [ "$(json_get "$CART_AFTER_DEL" "d['data']['totalSelectedCount']")" = "2" ] \
+  && ok "单删后剩余条目与汇总正确" || bad "单删后状态异常：$CART_AFTER_DEL"
+CART_CLEAR_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE/cart/items" \
+  -H "Authorization: Bearer $CART_AT")
+CART_CLEAR_AGAIN=$(curl -s -o /dev/null -w "%{http_code}" -X DELETE "$BASE/cart/items" \
+  -H "Authorization: Bearer $CART_AT")
+[ "$CART_CLEAR_CODE" = "204" ] && [ "$CART_CLEAR_AGAIN" = "204" ] \
+  && ok "清空购物车幂等并返回 204" || bad "清空异常：${CART_CLEAR_CODE}/${CART_CLEAR_AGAIN}"
+CART_EMPTY=$(curl -s "$BASE/cart/items" -H "Authorization: Bearer $CART_AT")
+[ "$(json_get "$CART_EMPTY" "len(d['data']['items'])")" = "0" ] \
+  && [ "$(json_get "$CART_EMPTY" "d['data']['totalSelectedCount']")" = "0" ] \
+  && ok "清空后返回真正空车" || bad "空车视图异常：$CART_EMPTY"
+CART_KEYS_LEFT=$($DC exec -T redis redis-cli --raw EXISTS "ns:dev:cart:items:$CART_USER" "ns:dev:cart:recent:$CART_USER" 2>/dev/null)
+[ "$CART_KEYS_LEFT" = "0" ] && ok "空车删除 items/recent 两个 Redis 键" || bad "空车键未清理：$CART_KEYS_LEFT"
+CART_REVOKED=$(curl -s "$BASE/cart/items" -H "Authorization: Bearer $AT")
+[ "$(json_get "$CART_REVOKED" "d['code']")" = "IDN-2001" ] \
+  && ok "identity 已吊销令牌访问 cart 被拒" || bad "cart 吊销检查异常：$CART_REVOKED"
+
+echo ""
+echo "TC-04 结果：PASS=${pass}  FAIL=${fail}（累计，含 TC-01～TC-03）"
+echo "==================================================================="
+echo "TC-05..TC-15: NOT IMPLEMENTED"
 cat <<'EOF'
   待各服务垂直切片落地后实现：
-  - cart Redis 增删改查             → TC-04
   - order 下单 Saga + 幂等          → TC-05 / TC-06 / TC-07
   - payment 回调验签 + 幂等         → TC-08 / TC-09
   - 限流 / 熔断                     → TC-10 / TC-11
@@ -350,5 +475,5 @@ if [ "$fail" -gt 0 ]; then
   echo "RESULT: FAIL"
   exit 40
 fi
-echo "RESULT: PASS (TC-01 identity + TC-02 catalog + TC-03 search verified, TC-04..TC-15 not implemented)"
+echo "RESULT: PASS (TC-01 identity + TC-02 catalog + TC-03 search + TC-04 cart verified, TC-05..TC-15 not implemented)"
 exit 0

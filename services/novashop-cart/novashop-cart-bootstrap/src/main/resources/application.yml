@@ -22,53 +22,49 @@ management:
     tags:
       application: ${spring.application.name}
 
-# 本地开发端口分配：8085（见 services/README.md 端口表）
-# Snowflake workerId（本地固定，prod 由 K8s Downward API 注入 pod ordinal）
+# cart 仅依赖 Redis 与 identity 公钥，不接入 PG/JPA/Kafka。
 novashop:
   snowflake:
     worker-id: 5
+  jwt:
+    public-key: ${JWT_PUBLIC_KEY:}
 
 ---
-# local 骨架 profile：不依赖 PG/Redis/Kafka，使用内存仓储
+# local：固定开发公钥 + 内存仓储/幂等/吊销名单
 spring:
   config:
     activate:
       on-profile: local
   autoconfigure:
     exclude:
-      - org.springframework.boot.autoconfigure.jdbc.DataSourceAutoConfiguration
-      - org.springframework.boot.autoconfigure.orm.jpa.HibernateJpaAutoConfiguration
       - org.springframework.boot.autoconfigure.data.redis.RedisAutoConfiguration
-      - org.springframework.boot.autoconfigure.kafka.KafkaAutoConfiguration
-  kafka:
-    producer:
-      bootstrap-servers: ${KAFKA_BROKERS:localhost:9092}
 
 logging:
   level:
     com.novashop: INFO
     org.springframework: WARN
 
+novashop:
+  jwt:
+    public-key: |
+      -----BEGIN PUBLIC KEY-----
+      MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAwYYdVKV6q/DBf/p7swDy
+      mCvL2LcMj6vYXLfScJB/ZgOa5zKyKS2pN0nUbGB79p28NWycT8a3SUSgXRX6OPJl
+      6gFGT6NO3TQt6A2SAjJUTM2AtfPClTbfBWqIBGsceP77+PBTPz3c1lXXsP6I4AUo
+      ACvLr2XFPypBTsyJoIGfC7Vld8/P9pTVbUi6Av9qrxaB3v7dhTifZbGRqhgEQyeg
+      BI2kVpLifMCDU0wBidXm8ws1/Tzi/dHlpKLHS5fMVbba9oAa0/aIyEZS+D9i1VSA
+      lJn1hx34GfyplrgQC7y1IS4qK9DC+8An58riBBwnvLBA9sYXPIZjNBjfAcj3GzRY
+      WwIDAQAB
+      -----END PUBLIC KEY-----
+
 ---
-# docker profile：连接 Compose 中间件
+# docker：Redis Hash/ZSet 主存储与 identity 吊销名单
 spring:
   config:
     activate:
       on-profile: docker
-  datasource:
-    url: jdbc:postgresql://${PG_HOST:postgres}:5432/cart
-    username: ${PG_USER:postgres}
-    password: ${PG_PASSWORD}
-    driver-class-name: org.postgresql.Driver
-  jpa:
-    hibernate:
-      ddl-auto: validate
   data:
     redis:
       host: ${REDIS_HOST:redis}
       port: 6379
-  kafka:
-    bootstrap-servers: ${KAFKA_BROKERS:kafka:9092}
-    producer:
-      key-serializer: org.apache.kafka.common.serialization.StringSerializer
-      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+      timeout: 5s

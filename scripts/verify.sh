@@ -8,8 +8,8 @@
 #   L2 进程与探针 — 真实校验
 #   L3 依赖连通   — 真实校验（PG / Redis / Kafka / OpenSearch）
 #   L4 配置与安全 — SKIPPED：骨架无 Nacos 配置加载与 config-version，待垂直切片 + M4
-#   L5 业务可用   — identity / catalog / search 垂直切片真实校验；
-#                   其余服务仍为骨架，业务用例 TC-04..TC-15 未启用
+#   L5 业务可用   — identity / catalog / search / cart 垂直切片真实校验；
+#                   其余服务仍为骨架，业务用例 TC-05..TC-15 未启用
 # 任一级（L1-L3）失败即停止并输出诊断（docs/08 §6）。
 # 退出码：0 = L1-L3 全通过；30 = 校验失败。
 # =============================================================================
@@ -209,7 +209,7 @@ echo "L4 配置与安全      SKIPPED"
 echo "  原因：骨架服务无 Nacos 配置加载与 config-version（docs/08 §6 L4）。"
 echo "        待：M1 续各服务垂直切片接入 Nacos 配置 + M4 密钥/网络策略校验后启用。"
 echo ""
-# L5 业务可用：已落地的垂直切片做真实校验（identity / catalog），其余服务仍为骨架。
+# L5 业务可用：已落地的垂直切片做真实校验，其余服务仍为骨架。
 echo "L5 业务可用"
 L5_BASE="${VERIFY_BASE_URL:-http://127.0.0.1}/api/v1"
 L5_PASSED=()
@@ -252,10 +252,42 @@ else
   fail=1
 fi
 
+# --- cart：登录身份加购 + 网关查询 + Redis Hash/TTL + 单条目清理 ---
+L5_USER_ID=$(python3 -c "import sys,json; print(json.load(sys.stdin)['data']['userId'])" 2>/dev/null <<<"$L5_ME")
+L5_CART_SKU="verify-cart-${TS}"
+L5_CART_KEY="verify-${TS}-000000000001"
+L5_CART_ADD=$(curl -s --max-time 10 -X PUT "$L5_BASE/cart/items" \
+  -H "Authorization: Bearer $L5_AT" -H "Idempotency-Key: $L5_CART_KEY" \
+  -H 'Content-Type: application/json' -d "{\"skuId\":\"$L5_CART_SKU\",\"quantity\":1}" 2>/dev/null)
+L5_CART_VIEW=$(curl -s --max-time 10 "$L5_BASE/cart/items" -H "Authorization: Bearer $L5_AT" 2>/dev/null)
+L5_CART_QTY=$(python3 -c "import sys,json; d=json.load(sys.stdin); print(next(i['quantity'] for i in d['data']['items'] if i['skuId']=='$L5_CART_SKU'))" 2>/dev/null <<<"$L5_CART_VIEW")
+L5_CART_HASH=$($DC exec -T redis redis-cli --raw HGET "ns:dev:cart:items:$L5_USER_ID" "$L5_CART_SKU" 2>/dev/null)
+L5_CART_HASH_QTY=$(python3 -c "import sys,json; print(json.load(sys.stdin)['qty'])" 2>/dev/null <<<"$L5_CART_HASH")
+L5_CART_ITEMS_TTL=$($DC exec -T redis redis-cli --raw TTL "ns:dev:cart:items:$L5_USER_ID" 2>/dev/null)
+L5_CART_RECENT_TTL=$($DC exec -T redis redis-cli --raw TTL "ns:dev:cart:recent:$L5_USER_ID" 2>/dev/null)
+L5_CART_OK=1
+if [ "$L5_CART_QTY" != "1" ] || [ "$L5_CART_HASH_QTY" != "1" ]; then
+  L5_CART_OK=0
+fi
+if ! [[ "$L5_CART_ITEMS_TTL" =~ ^[0-9]+$ ]] || ! [[ "$L5_CART_RECENT_TTL" =~ ^[0-9]+$ ]] \
+    || [ "$L5_CART_ITEMS_TTL" -le 0 ] || [ "$L5_CART_RECENT_TTL" -le 0 ]; then
+  L5_CART_OK=0
+fi
+L5_CART_CLEAN=$(curl -s -o /dev/null -w "%{http_code}" --max-time 10 -X DELETE \
+  "$L5_BASE/cart/items/$L5_CART_SKU" -H "Authorization: Bearer $L5_AT" 2>/dev/null)
+[ "$L5_CART_CLEAN" = "204" ] || L5_CART_OK=0
+if [ "$L5_CART_OK" -eq 1 ]; then
+  L5_PASSED+=("cart=JWT加购+RedisHash/TTL+清理")
+else
+  echo "  cart FAIL: add=$L5_CART_ADD view=$L5_CART_VIEW hash=$L5_CART_HASH ttl=${L5_CART_ITEMS_TTL}/${L5_CART_RECENT_TTL} cleanup=$L5_CART_CLEAN"
+  echo "  诊断：docker compose --env-file deploy/compose/.env -f $COMPOSE_FILE logs --tail=80 cart redis"
+  fail=1
+fi
+
 if [ ${#L5_PASSED[@]} -gt 0 ]; then
   echo "L5 业务可用        PASS   ${L5_PASSED[*]}"
-  echo "  其余服务（cart/inventory/order/payment/notification/bff-web）仍为骨架，"
-  echo "  对应用例 TC-04..TC-15 未启用，详见 make e2e 输出。"
+  echo "  其余服务（inventory/order/payment/notification/bff-web）仍为骨架，"
+  echo "  对应用例 TC-05..TC-15 未启用，详见 make e2e 输出。"
 else
   echo "L5 业务可用        FAIL"
 fi

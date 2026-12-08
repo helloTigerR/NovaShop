@@ -320,11 +320,21 @@ services:
         limits: { memory: 512m }
 
   cart:
-    <<: *app-base
+    profiles: ["core", "full"]
+    restart: unless-stopped
+    env_file: [.env]
     build:
       context: ../../services
       dockerfile: novashop-cart/Dockerfile
     image: novashop/cart:${IMAGE_TAG:-1.0.0-local}
+    environment:
+      SPRING_PROFILES_ACTIVE: docker
+      REDIS_HOST: redis
+      JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY}
+    depends_on:
+      redis: { condition: service_healthy }
+    networks: [app, data]
+    logging: *logging
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8085/actuator/health/readiness || exit 1"]
       interval: 5s

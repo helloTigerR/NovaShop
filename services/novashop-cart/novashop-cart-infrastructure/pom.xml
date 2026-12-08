@@ -10,12 +10,17 @@
     </parent>
     <artifactId>novashop-cart-infrastructure</artifactId>
     <name>novashop-cart-infrastructure</name>
-    <description>购物车服务 - 基础设施层：JPA/MyBatis、Kafka、Redis、gRPC 客户端实现</description>
+    <description>购物车服务 - 基础设施层：Redis 主存储、幂等与 JWT 校验</description>
 
     <dependencies>
         <dependency>
             <groupId>com.novashop</groupId>
             <artifactId>novashop-cart-domain</artifactId>
+        </dependency>
+        <!-- 实现应用层端口（幂等存储 / 鉴权） -->
+        <dependency>
+            <groupId>com.novashop</groupId>
+            <artifactId>novashop-cart-application</artifactId>
         </dependency>
         <dependency>
             <groupId>com.novashop</groupId>
@@ -26,20 +31,34 @@
             <artifactId>lombok</artifactId>
             <scope>provided</scope>
         </dependency>
-        <!-- 数据访问 -->
+        <!-- Redis Hash + ZSet 主存储、用户锁、幂等与令牌吊销名单 -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-starter-data-jpa</artifactId>
+            <artifactId>spring-boot-starter-data-redis</artifactId>
         </dependency>
         <dependency>
-            <groupId>org.postgresql</groupId>
-            <artifactId>postgresql</artifactId>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+        <!-- RS256 JWT -->
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-api</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-impl</artifactId>
             <scope>runtime</scope>
         </dependency>
-        <!-- 消息 -->
         <dependency>
-            <groupId>org.springframework.kafka</groupId>
-            <artifactId>spring-kafka</artifactId>
+            <groupId>io.jsonwebtoken</groupId>
+            <artifactId>jjwt-jackson</artifactId>
+            <scope>runtime</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.springframework.boot</groupId>
+            <artifactId>spring-boot-starter-test</artifactId>
+            <scope>test</scope>
         </dependency>
     </dependencies>
 </project>

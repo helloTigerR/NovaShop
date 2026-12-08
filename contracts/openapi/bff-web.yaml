@@ -206,7 +206,19 @@ components:
       allOf:
         - $ref: "./cart.yaml#/components/schemas/CartItem"
         - type: object
+          required: [productId, skuName, unitPriceAmount]
           properties:
+            productId:
+              type: string
+              example: "10001"
+            skuName:
+              type: string
+              example: "无线降噪耳机 黑色"
+            unitPriceAmount:
+              type: integer
+              format: int64
+              description: BFF 查询 catalog 得到的实时单价（分），非购物车快照。
+              example: 9950
             availableStock:
               type: integer
               description: 可售库存，用于前端展示与数量上限。
@@ -237,7 +249,7 @@ components:
       properties:
         items:
           type: array
-          items: { $ref: "./cart.yaml#/components/schemas/CartItem" }
+          items: { $ref: "#/components/schemas/CartAggregatedItem" }
         address:
           $ref: "./_common.yaml#/components/schemas/Address"
         coupon:
