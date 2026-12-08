@@ -16,12 +16,23 @@ public class Stock {
     private int reservedQuantity;
 
     public Stock(String skuId, int availableQuantity) {
+        this(skuId, availableQuantity, 0);
+    }
+
+    private Stock(String skuId, int availableQuantity, int reservedQuantity) {
         this.skuId = skuId;
         this.availableQuantity = availableQuantity;
-        this.reservedQuantity = 0;
+        this.reservedQuantity = reservedQuantity;
+    }
+
+    public static Stock reconstitute(String skuId, int availableQuantity, int reservedQuantity) {
+        return new Stock(skuId, availableQuantity, reservedQuantity);
     }
 
     public void reserve(int quantity) {
+        if (quantity <= 0) {
+            throw new IllegalArgumentException("预占数量必须大于 0");
+        }
         if (availableQuantity < quantity) {
             throw new BusinessException(ErrorCode.STOCK_INSUFFICIENT,
                     String.format("sku %s 库存不足，可用 %d，预占 %d", skuId, availableQuantity, quantity));

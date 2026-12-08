@@ -1,0 +1,12 @@
+# 仓库根构建上下文：仅排除本地产物、密钥与缓存，contracts 必须保留。
+.git
+.idea
+.vscode
+.trae
+**/target
+**/.mvn/wrapper/*.jar
+*.iml
+logs
+**/.env
+**/*.pem
+**/*.key

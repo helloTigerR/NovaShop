@@ -8,8 +8,8 @@
 #   L2 进程与探针 — 真实校验
 #   L3 依赖连通   — 真实校验（PG / Redis / Kafka / OpenSearch）
 #   L4 配置与安全 — SKIPPED：骨架无 Nacos 配置加载与 config-version，待垂直切片 + M4
-#   L5 业务可用   — identity / catalog / search / cart 垂直切片真实校验；
-#                   其余服务仍为骨架，业务用例 TC-05..TC-15 未启用
+#   L5 业务可用   — identity / catalog / search / cart / checkout 垂直切片真实校验；
+#                   其余服务仍为骨架，业务用例 TC-08..TC-15 未启用
 # 任一级（L1-L3）失败即停止并输出诊断（docs/08 §6）。
 # 退出码：0 = L1-L3 全通过；30 = 校验失败。
 # =============================================================================
@@ -213,6 +213,10 @@ echo ""
 echo "L5 业务可用"
 L5_BASE="${VERIFY_BASE_URL:-http://127.0.0.1}/api/v1"
 L5_PASSED=()
+l5_pg() {
+  local database="$1" sql="$2"
+  $DC exec -T postgres psql -U "$PG_USER" -d "$database" -Atc "$sql" 2>/dev/null
+}
 
 # --- identity：登录 + RS256 JWT + users/me ---
 L5_LOGIN=$(curl -s --max-time 10 -X POST "$L5_BASE/auth/login" -H 'Content-Type: application/json' \
@@ -284,10 +288,47 @@ else
   fail=1
 fi
 
+# --- checkout：真实 gRPC 取价/预占 + PG 订单与库存，完成后清理测试数据 ---
+L5_ORDER_KEY="verify-order-$(date +%s)-000000000001"
+L5_ORDER_BODY='{"items":[{"skuId":"10001-1","quantity":1}],"addressId":"90001","couponId":null,"remark":"verify L5"}'
+L5_STOCK_BEFORE=$(l5_pg inventory "SELECT available FROM stocks WHERE sku_id='10001-1'")
+L5_ORDER_CREATE=$(curl -s --max-time 15 -X POST "$L5_BASE/orders" \
+  -H "Authorization: Bearer $L5_AT" -H "Idempotency-Key: $L5_ORDER_KEY" \
+  -H 'Content-Type: application/json' -d "$L5_ORDER_BODY" 2>/dev/null)
+L5_ORDER_ID=$(python3 -c "import sys,json; print(json.load(sys.stdin)['data']['orderId'])" 2>/dev/null <<<"$L5_ORDER_CREATE")
+if [ -z "$L5_ORDER_ID" ]; then
+  L5_ORDER_ID=$(l5_pg order "SELECT order_id FROM orders WHERE user_id='${L5_USER_ID}' AND idempotency_key='${L5_ORDER_KEY}'")
+fi
+L5_ORDER_DB=$(l5_pg order "SELECT status||','||payable_amount FROM orders WHERE order_id='${L5_ORDER_ID}'")
+L5_RESERVATION_DB=$(l5_pg inventory "SELECT status FROM stock_reservations WHERE order_id='${L5_ORDER_ID}'")
+L5_STOCK_AFTER=$(l5_pg inventory "SELECT available FROM stocks WHERE sku_id='10001-1'")
+L5_ORDER_OK=1
+if [ "$L5_ORDER_DB" != "STOCK_RESERVED,9950" ] || [ "$L5_RESERVATION_DB" != "RESERVED" ]; then
+  L5_ORDER_OK=0
+fi
+if ! [[ "$L5_STOCK_BEFORE" =~ ^[0-9]+$ ]] || [ "$L5_STOCK_AFTER" != "$((L5_STOCK_BEFORE - 1))" ]; then
+  L5_ORDER_OK=0
+fi
+if [ -n "$L5_ORDER_ID" ]; then
+  l5_pg inventory "UPDATE stocks s SET available=s.available+i.quantity,reserved=s.reserved-i.quantity FROM stock_reservation_items i JOIN stock_reservations r ON r.reservation_id=i.reservation_id WHERE r.order_id='${L5_ORDER_ID}' AND r.status='RESERVED' AND s.sku_id=i.sku_id" >/dev/null
+  l5_pg inventory "DELETE FROM stock_reservation_items WHERE reservation_id IN (SELECT reservation_id FROM stock_reservations WHERE order_id='${L5_ORDER_ID}')" >/dev/null
+  l5_pg inventory "DELETE FROM stock_reservations WHERE order_id='${L5_ORDER_ID}'" >/dev/null
+  l5_pg order "DELETE FROM outbox_event WHERE aggregate_id='${L5_ORDER_ID}'" >/dev/null
+  l5_pg order "DELETE FROM order_items WHERE order_id='${L5_ORDER_ID}'" >/dev/null
+  l5_pg order "DELETE FROM orders WHERE order_id='${L5_ORDER_ID}'" >/dev/null
+fi
+if [ "$L5_ORDER_OK" -eq 1 ]; then
+  L5_PASSED+=("checkout=gRPC取价+库存预占+PG订单+清理")
+else
+  echo "  checkout FAIL: create=$L5_ORDER_CREATE db=$L5_ORDER_DB reservation=$L5_RESERVATION_DB stock=${L5_STOCK_BEFORE}→${L5_STOCK_AFTER}"
+  echo "  诊断：docker compose --env-file deploy/compose/.env -f $COMPOSE_FILE logs --tail=80 order inventory catalog"
+  fail=1
+fi
+
 if [ ${#L5_PASSED[@]} -gt 0 ]; then
   echo "L5 业务可用        PASS   ${L5_PASSED[*]}"
-  echo "  其余服务（inventory/order/payment/notification/bff-web）仍为骨架，"
-  echo "  对应用例 TC-05..TC-15 未启用，详见 make e2e 输出。"
+  echo "  其余服务（payment/notification/bff-web）仍为骨架，"
+  echo "  对应用例 TC-08..TC-15 未启用，详见 make e2e 输出。"
 else
   echo "L5 业务可用        FAIL"
 fi

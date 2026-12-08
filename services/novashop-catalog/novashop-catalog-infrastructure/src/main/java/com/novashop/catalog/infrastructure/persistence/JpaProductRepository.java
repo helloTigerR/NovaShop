@@ -13,6 +13,7 @@ import org.springframework.data.jpa.domain.Specification;
 import org.springframework.stereotype.Repository;
 
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -48,6 +49,14 @@ public class JpaProductRepository implements ProductRepository {
         return productJpa.findById(productId)
                 .filter(e -> e.getDeletedAt() == null)
                 .map(this::toDomainWithSkus);
+    }
+
+    @Override
+    public List<Product> findBySkuIds(Collection<String> skuIds) {
+        if (skuIds == null || skuIds.isEmpty()) {
+            return List.of();
+        }
+        return assembleWithSkus(productJpa.findBySkuIds(skuIds));
     }
 
     @Override

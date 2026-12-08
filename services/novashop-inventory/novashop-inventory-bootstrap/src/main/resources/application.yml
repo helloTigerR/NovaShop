@@ -27,9 +27,11 @@ management:
 novashop:
   snowflake:
     worker-id: 6
+  grpc:
+    port: ${INVENTORY_GRPC_PORT:9096}
 
 ---
-# local 骨架 profile：不依赖 PG/Redis/Kafka，使用内存仓储
+# local 开发 profile：不依赖 PG/Redis/Kafka，使用具备同等预占语义的内存仓储
 spring:
   config:
     activate:
@@ -63,6 +65,11 @@ spring:
   jpa:
     hibernate:
       ddl-auto: validate
+    open-in-view: false
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
   data:
     redis:
       host: ${REDIS_HOST:redis}
@@ -72,3 +79,7 @@ spring:
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
+
+novashop:
+  grpc:
+    port: ${INVENTORY_GRPC_PORT:9090}

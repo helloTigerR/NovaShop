@@ -65,7 +65,7 @@ paths:
         "400": { $ref: "./_common.yaml#/components/responses/BadRequest" }
         "401": { $ref: "./_common.yaml#/components/responses/Unauthorized" }
         "409":
-          description: 库存不足或状态冲突
+          description: 库存不足、同幂等键请求内容冲突（ORD-5003）或状态冲突
           content:
             application/json:
               schema: { $ref: "./_common.yaml#/components/schemas/ErrorResponse" }
@@ -288,7 +288,7 @@ components:
           type:
             - string
             - "null"
-          description: 优惠券 ID，可空。
+          description: 优惠券 ID；当前下单切片仅支持 null，非空返回 400，后续优惠能力落地后启用。
           example: null
         remark:
           type: string

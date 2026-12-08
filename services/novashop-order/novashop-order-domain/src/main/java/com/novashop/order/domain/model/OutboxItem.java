@@ -2,34 +2,46 @@ package com.novashop.order.domain.model;
 
 import java.time.Instant;
 
-/**
- * 发件箱条目（Outbox Pattern）。
- * <p>
- * 与业务数据同库同事务写入，由独立 Publisher 轮询并投递到 Kafka，
- * 保证"业务变更"与"事件发布"的最终一致性（docs/05 §5.3）。
- * <p>
- * 事件 schema 对应 contracts/events/schemas/。
- */
+/** 与订单写入处于同一事务的 CloudEvents 发件箱条目。 */
 public class OutboxItem {
 
-    private final Long id;
-    private final String aggregateType;   // "order"
-    private final String aggregateId;     // orderId
-    private final String eventType;       // "novashop.order.order.created.v1"
-    private final String payload;         // JSON
+    private Long id;
+    private final String eventId;
+    private final String aggregateType;
+    private final String aggregateId;
+    private final String eventType;
+    private final String payload;
     private final Instant createdAt;
     private OutboxStatus status;
+    private int retryCount;
     private Instant publishedAt;
 
-    public OutboxItem(Long id, String aggregateType, String aggregateId,
+    public OutboxItem(Long id, String eventId, String aggregateType, String aggregateId,
                       String eventType, String payload, Instant createdAt) {
+        this(id, eventId, aggregateType, aggregateId, eventType, payload, createdAt,
+                OutboxStatus.PENDING, 0, null);
+    }
+
+    public OutboxItem(Long id, String eventId, String aggregateType, String aggregateId,
+                      String eventType, String payload, Instant createdAt,
+                      OutboxStatus status, int retryCount, Instant publishedAt) {
         this.id = id;
+        this.eventId = eventId;
         this.aggregateType = aggregateType;
         this.aggregateId = aggregateId;
         this.eventType = eventType;
         this.payload = payload;
         this.createdAt = createdAt;
-        this.status = OutboxStatus.PENDING;
+        this.status = status;
+        this.retryCount = retryCount;
+        this.publishedAt = publishedAt;
+    }
+
+    public void assignId(long id) {
+        if (this.id != null && this.id != id) {
+            throw new IllegalStateException("Outbox ID 已分配");
+        }
+        this.id = id;
     }
 
     public void markPublished(Instant publishedAt) {
@@ -39,15 +51,17 @@ public class OutboxItem {
 
     public void markFailed() {
         this.status = OutboxStatus.FAILED;
+        this.retryCount++;
     }
 
-    // getters
     public Long getId() { return id; }
+    public String getEventId() { return eventId; }
     public String getAggregateType() { return aggregateType; }
     public String getAggregateId() { return aggregateId; }
     public String getEventType() { return eventType; }
     public String getPayload() { return payload; }
     public Instant getCreatedAt() { return createdAt; }
     public OutboxStatus getStatus() { return status; }
+    public int getRetryCount() { return retryCount; }
     public Instant getPublishedAt() { return publishedAt; }
 }

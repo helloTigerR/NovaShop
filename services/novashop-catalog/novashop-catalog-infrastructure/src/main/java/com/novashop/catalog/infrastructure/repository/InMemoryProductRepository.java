@@ -8,7 +8,9 @@ import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Repository;
 
 import java.time.Instant;
+import java.util.Collection;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -48,6 +50,18 @@ public class InMemoryProductRepository implements ProductRepository {
     @Override
     public Optional<Product> findById(String productId) {
         return Optional.ofNullable(store.get(productId)).filter(p -> !p.isDeleted());
+    }
+
+    @Override
+    public List<Product> findBySkuIds(Collection<String> skuIds) {
+        if (skuIds == null || skuIds.isEmpty()) {
+            return List.of();
+        }
+        var requestedIds = new HashSet<>(skuIds);
+        return store.values().stream()
+                .filter(p -> !p.isDeleted())
+                .filter(p -> p.getSkus().stream().anyMatch(s -> requestedIds.contains(s.getSkuId())))
+                .collect(Collectors.toList());
     }
 
     @Override

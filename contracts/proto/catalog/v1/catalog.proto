@@ -38,6 +38,7 @@ message SkuPriceView {
   string currency = 4;
   ProductStatus status = 5;
   int64 version = 6;        // 商品版本号，用于价格漂移校验
+  string sku_name = 7;      // 商品标题与 SKU 属性值组成的名称快照
 }
 
 message BatchGetSkuPriceResponse {

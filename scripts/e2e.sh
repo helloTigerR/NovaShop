@@ -7,7 +7,10 @@
 #   TC-02 商品详情   — 已实现（catalog 垂直切片：JPA + Redis 缓存 + Outbox 事件 + 乐观锁）
 #   TC-03 商品搜索   — 已实现（OpenSearch + Kafka 事件同步 + 外部版本号幂等）
 #   TC-04 购物车     — 已实现（Redis Hash/ZSet + TTL + JWT + 幂等）
-#   TC-05..TC-15     — NOT IMPLEMENTED，待对应服务垂直切片落地。
+#   TC-05 下单       — 已实现（catalog/inventory gRPC + JPA + Outbox + Kafka）
+#   TC-06 下单幂等   — 已实现（唯一约束 + 请求哈希 + 原单恢复预占）
+#   TC-07 库存不足   — 已实现（批量预占全回滚 + 订单 CLOSED + order.closed）
+#   TC-08..TC-15     — NOT IMPLEMENTED，待对应服务垂直切片落地。
 #
 # 调用路径：宿主 → Nginx:80 → APISIX → 业务服务（真实用户路径，非直连容器）。
 # 退出码：0 = 已实现用例全部通过；40 = 有用例失败（docs/08 §3.1）。
@@ -18,6 +21,12 @@ MODE="${1:-compose}"
 PROFILE="${2:-core}"
 BASE="${E2E_BASE_URL:-http://127.0.0.1}/api/v1"
 DC="docker compose --env-file deploy/compose/.env -f deploy/compose/docker-compose.yml --profile $PROFILE"
+PG_USER="${PG_USER:-postgres}"
+if [ -f deploy/compose/.env ]; then
+  while IFS='=' read -r key value; do
+    if [ "$key" = "PG_USER" ]; then PG_USER="$value"; fi
+  done < deploy/compose/.env
+fi
 
 fail=0
 pass=0
@@ -27,6 +36,39 @@ bad()  { echo "  [FAIL] $1"; fail=$((fail + 1)); }
 
 # json_get <json> <python-expr-on-data>
 json_get() { python3 -c "import sys,json; d=json.load(sys.stdin); print($2)" 2>/dev/null <<<"$1"; }
+
+pg_query() {
+  local database="$1" sql="$2"
+  $DC exec -T postgres psql -U "$PG_USER" -d "$database" -Atc "$sql" 2>/dev/null
+}
+
+wait_order_outbox() {
+  local order_id="$1" event_type="$2" status=""
+  for ((i=0; i<40; i++)); do
+    status=$(pg_query order "SELECT status FROM outbox_event WHERE aggregate_id='${order_id}' AND event_type='${event_type}' ORDER BY id DESC LIMIT 1")
+    [ "$status" = "PUBLISHED" ] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+kafka_has_order() {
+  local topic="$1" order_id="$2"
+  $DC exec -T kafka kafka-console-consumer.sh --bootstrap-server kafka:9092 \
+    --topic "$topic" --from-beginning --timeout-ms 10000 2>/dev/null \
+    | python3 -c "import sys,json; oid='${order_id}'; print(any((lambda d: d.get('data',{}).get('orderId')==oid)(json.loads(line)) for line in sys.stdin if line.strip()))" 2>/dev/null
+}
+
+cleanup_order() {
+  local order_id="$1"
+  [ -n "$order_id" ] || return 0
+  pg_query inventory "UPDATE stocks s SET available=s.available+i.quantity,reserved=s.reserved-i.quantity FROM stock_reservation_items i JOIN stock_reservations r ON r.reservation_id=i.reservation_id WHERE r.order_id='${order_id}' AND r.status='RESERVED' AND s.sku_id=i.sku_id" >/dev/null
+  pg_query inventory "DELETE FROM stock_reservation_items WHERE reservation_id IN (SELECT reservation_id FROM stock_reservations WHERE order_id='${order_id}')" >/dev/null
+  pg_query inventory "DELETE FROM stock_reservations WHERE order_id='${order_id}'" >/dev/null
+  pg_query order "DELETE FROM outbox_event WHERE aggregate_id='${order_id}'" >/dev/null
+  pg_query order "DELETE FROM order_items WHERE order_id='${order_id}'" >/dev/null
+  pg_query order "DELETE FROM orders WHERE order_id='${order_id}'" >/dev/null
+}
 
 # 等待最终一致的检索结果；额外参数原样传给 curl（如 --data-urlencode）。
 wait_search() {
@@ -458,11 +500,164 @@ CART_REVOKED=$(curl -s "$BASE/cart/items" -H "Authorization: Bearer $AT")
 
 echo ""
 echo "TC-04 结果：PASS=${pass}  FAIL=${fail}（累计，含 TC-01～TC-03）"
+
 echo "==================================================================="
-echo "TC-05..TC-15: NOT IMPLEMENTED"
+echo "TC-05 下单（catalog + inventory + order 垂直切片）"
+echo "-------------------------------------------------------------------"
+
+ORDER_AT="$CART_AT"
+ORDER_USER="$CART_USER"
+ORDER_KEY="order-e2e-${SUFFIX}-000000000001"
+ORDER_BODY='{"items":[{"skuId":"10001-1","quantity":2}],"addressId":"90001","couponId":null,"remark":"E2E checkout"}'
+ORDER_STOCK_BEFORE=$(pg_query inventory "SELECT available FROM stocks WHERE sku_id='10001-1'")
+ORDER_RESERVED_BEFORE=$(pg_query inventory "SELECT reserved FROM stocks WHERE sku_id='10001-1'")
+
+ORDER_NOAUTH=$(curl -s -X POST "$BASE/orders" -H "Idempotency-Key: $ORDER_KEY" \
+  -H 'Content-Type: application/json' -d "$ORDER_BODY")
+[ "$(json_get "$ORDER_NOAUTH" "d['code']")" = "IDN-2001" ] \
+  && ok "无令牌下单返回 IDN-2001" || bad "下单鉴权异常：$ORDER_NOAUTH"
+ORDER_REVOKED=$(curl -s -X POST "$BASE/orders" -H "Authorization: Bearer $AT" \
+  -H "Idempotency-Key: $ORDER_KEY" -H 'Content-Type: application/json' -d "$ORDER_BODY")
+[ "$(json_get "$ORDER_REVOKED" "d['code']")" = "IDN-2001" ] \
+  && ok "已吊销令牌下单被拒" || bad "order 吊销检查异常：$ORDER_REVOKED"
+
+ORDER_CREATE_CODE=$(curl -s -o /tmp/e2e-order-create.json -w "%{http_code}" -X POST "$BASE/orders" \
+  -H "Authorization: Bearer $ORDER_AT" -H 'X-User-Id: forged-user' \
+  -H "Idempotency-Key: $ORDER_KEY" -H 'Content-Type: application/json' -d "$ORDER_BODY")
+ORDER_CREATE=$(cat /tmp/e2e-order-create.json)
+ORDER_ID=$(json_get "$ORDER_CREATE" "d['data']['orderId']")
+[ "$ORDER_CREATE_CODE" = "201" ] && [ -n "$ORDER_ID" ] \
+  && ok "经 Nginx→APISIX 创建订单返回 201" || bad "创建订单异常：HTTP $ORDER_CREATE_CODE $ORDER_CREATE"
+[ "$(json_get "$ORDER_CREATE" "d['data']['status']")" = "STOCK_RESERVED" ] \
+  && [ "$(json_get "$ORDER_CREATE" "d['data']['totalAmount']")" = "19900" ] \
+  && [ "$(json_get "$ORDER_CREATE" "d['data']['payableAmount']")" = "19900" ] \
+  && ok "catalog gRPC 真实价格快照为 19900，库存预占成功" || bad "订单金额/状态异常：$ORDER_CREATE"
+
+ORDER_DB=$(pg_query order "SELECT status||','||total_amount||','||payable_amount FROM orders WHERE order_id='${ORDER_ID}'")
+[ "$ORDER_DB" = "STOCK_RESERVED,19900,19900" ] \
+  && ok "PostgreSQL 订单状态与金额真实持久化" || bad "订单数据库状态异常：$ORDER_DB"
+ORDER_ITEM_DB=$(pg_query order "SELECT sku_name||','||unit_price_amount||','||quantity FROM order_items WHERE order_id='${ORDER_ID}' AND sku_id='10001-1'")
+[ "$ORDER_ITEM_DB" = "无线降噪耳机 黑色,9950,2" ] \
+  && ok "订单明细保存真实 SKU 名称和单价快照" || bad "订单明细快照异常：$ORDER_ITEM_DB"
+ORDER_STOCK_AFTER=$(pg_query inventory "SELECT available FROM stocks WHERE sku_id='10001-1'")
+ORDER_RESERVED_AFTER=$(pg_query inventory "SELECT reserved FROM stocks WHERE sku_id='10001-1'")
+if [[ "$ORDER_STOCK_BEFORE" =~ ^[0-9]+$ ]] && [[ "$ORDER_RESERVED_BEFORE" =~ ^[0-9]+$ ]] \
+    && [ "$ORDER_STOCK_AFTER" = "$((ORDER_STOCK_BEFORE - 2))" ] \
+    && [ "$ORDER_RESERVED_AFTER" = "$((ORDER_RESERVED_BEFORE + 2))" ]; then
+  ok "inventory gRPC 条件更新真实扣减可售并增加预占"
+else
+  bad "库存更新异常：available=${ORDER_STOCK_BEFORE}→${ORDER_STOCK_AFTER} reserved=${ORDER_RESERVED_BEFORE}→${ORDER_RESERVED_AFTER}"
+fi
+ORDER_RESERVATION=$(pg_query inventory "SELECT status FROM stock_reservations WHERE order_id='${ORDER_ID}'")
+[ "$ORDER_RESERVATION" = "RESERVED" ] \
+  && ok "库存预占记录与 orderId 关联" || bad "预占记录异常：$ORDER_RESERVATION"
+
+if wait_order_outbox "$ORDER_ID" "novashop.order.order.created.v1"; then
+  ok "order.created Outbox 已标记 PUBLISHED"
+else
+  bad "order.created Outbox 未及时投递"
+fi
+[ "$(kafka_has_order novashop.order.order.created.v1 "$ORDER_ID")" = "True" ] \
+  && ok "Kafka 中可见真实 order.created CloudEvent" || bad "Kafka 未查到 order.created"
+
+ORDER_DETAIL=$(curl -s "$BASE/orders/$ORDER_ID" -H "Authorization: Bearer $ORDER_AT")
+[ "$(json_get "$ORDER_DETAIL" "d['data']['items'][0]['unitPriceAmount']")" = "9950" ] \
+  && [ "$(json_get "$ORDER_DETAIL" "d['data']['items'][0]['subtotalAmount']")" = "19900" ] \
+  && ok "GET 订单详情返回真实明细快照" || bad "订单详情异常：$ORDER_DETAIL"
+ORDER_FORBIDDEN=$(curl -s "$BASE/orders/$ORDER_ID" -H "Authorization: Bearer $NEWAT")
+[ "$(json_get "$ORDER_FORBIDDEN" "d['code']")" = "COM-1003" ] \
+  && ok "其他用户读取订单返回 COM-1003" || bad "订单归属校验异常：$ORDER_FORBIDDEN"
+
+echo ""
+echo "TC-05 结果：PASS=${pass}  FAIL=${fail}（累计，含 TC-01～TC-04）"
+echo "==================================================================="
+echo "TC-06 下单幂等"
+echo "-------------------------------------------------------------------"
+
+ORDER_REPLAY_CODE=$(curl -s -o /tmp/e2e-order-replay.json -w "%{http_code}" -X POST "$BASE/orders" \
+  -H "Authorization: Bearer $ORDER_AT" -H "Idempotency-Key: $ORDER_KEY" \
+  -H 'Content-Type: application/json' -d "$ORDER_BODY")
+ORDER_REPLAY=$(cat /tmp/e2e-order-replay.json)
+ORDER_REPLAY_ID=$(json_get "$ORDER_REPLAY" "d['data']['orderId']")
+[ "$ORDER_REPLAY_CODE" = "201" ] && [ "$ORDER_REPLAY_ID" = "$ORDER_ID" ] \
+  && ok "同键同请求返回同一 orderId" || bad "订单幂等重放异常：HTTP $ORDER_REPLAY_CODE $ORDER_REPLAY"
+ORDER_STOCK_REPLAY=$(pg_query inventory "SELECT available FROM stocks WHERE sku_id='10001-1'")
+ORDER_COUNT=$(pg_query order "SELECT count(*) FROM orders WHERE user_id='${ORDER_USER}' AND idempotency_key='${ORDER_KEY}'")
+[ "$ORDER_STOCK_REPLAY" = "$ORDER_STOCK_AFTER" ] && [ "$ORDER_COUNT" = "1" ] \
+  && ok "重放不产生第二单且不重复扣库存" || bad "重放产生副作用：orders=$ORDER_COUNT stock=$ORDER_STOCK_REPLAY"
+
+ORDER_CONFLICT_BODY='{"items":[{"skuId":"10001-1","quantity":3}],"addressId":"90001","couponId":null,"remark":"E2E checkout"}'
+ORDER_CONFLICT=$(curl -s -X POST "$BASE/orders" -H "Authorization: Bearer $ORDER_AT" \
+  -H "Idempotency-Key: $ORDER_KEY" -H 'Content-Type: application/json' -d "$ORDER_CONFLICT_BODY")
+[ "$(json_get "$ORDER_CONFLICT" "d['code']")" = "ORD-5003" ] \
+  && ok "同键异请求返回 ORD-5003" || bad "幂等请求哈希冲突异常：$ORDER_CONFLICT"
+ORDER_STOCK_CONFLICT=$(pg_query inventory "SELECT available FROM stocks WHERE sku_id='10001-1'")
+[ "$ORDER_STOCK_CONFLICT" = "$ORDER_STOCK_AFTER" ] \
+  && ok "幂等冲突不改变库存" || bad "冲突请求扣减库存：$ORDER_STOCK_CONFLICT"
+
+cleanup_order "$ORDER_ID"
+if [ "$ORDER_REPLAY_ID" != "$ORDER_ID" ]; then
+  cleanup_order "$ORDER_REPLAY_ID"
+fi
+ORDER_CLEANED=$(pg_query order "SELECT count(*) FROM orders WHERE order_id IN ('${ORDER_ID}','${ORDER_REPLAY_ID}')")
+RESERVATION_CLEANED=$(pg_query inventory "SELECT count(*) FROM stock_reservations WHERE order_id IN ('${ORDER_ID}','${ORDER_REPLAY_ID}')")
+[ "$ORDER_CLEANED" = "0" ] && [ "$RESERVATION_CLEANED" = "0" ] \
+  && ok "测试订单与预占数据已清理，库存已恢复" || bad "测试数据清理失败"
+
+echo ""
+echo "TC-06 结果：PASS=${pass}  FAIL=${fail}（累计，含 TC-01～TC-05）"
+echo "==================================================================="
+echo "TC-07 库存不足与批量预占回滚"
+echo "-------------------------------------------------------------------"
+
+TC07_KEY="order-e2e-${SUFFIX}-000000000002"
+TC07_BODY='{"items":[{"skuId":"10001-1","quantity":1},{"skuId":"10002-1","quantity":1}],"addressId":"90001","couponId":null}'
+TC07_POSITIVE_BEFORE=$(pg_query inventory "SELECT available FROM stocks WHERE sku_id='10001-1'")
+TC07_POSITIVE_RESERVED_BEFORE=$(pg_query inventory "SELECT reserved FROM stocks WHERE sku_id='10001-1'")
+TC07_ZERO_BEFORE=$(pg_query inventory "SELECT available FROM stocks WHERE sku_id='10002-1'")
+TC07_ZERO_RESERVED=$(pg_query inventory "SELECT reserved FROM stocks WHERE sku_id='10002-1'")
+pg_query inventory "UPDATE stocks SET available=0 WHERE sku_id='10002-1'" >/dev/null
+TC07_CODE=$(curl -s -o /tmp/e2e-order-stock.json -w "%{http_code}" -X POST "$BASE/orders" \
+  -H "Authorization: Bearer $ORDER_AT" -H "Idempotency-Key: $TC07_KEY" \
+  -H 'Content-Type: application/json' -d "$TC07_BODY")
+TC07_RESPONSE=$(cat /tmp/e2e-order-stock.json)
+[ "$TC07_CODE" = "409" ] && [ "$(json_get "$TC07_RESPONSE" "d['code']")" = "INV-4001" ] \
+  && ok "库存不足返回 409 + INV-4001" || bad "库存不足响应异常：HTTP $TC07_CODE $TC07_RESPONSE"
+TC07_ORDER_ID=$(pg_query order "SELECT order_id FROM orders WHERE user_id='${ORDER_USER}' AND idempotency_key='${TC07_KEY}'")
+TC07_STATUS=$(pg_query order "SELECT status||','||close_reason FROM orders WHERE order_id='${TC07_ORDER_ID}'")
+[ "$TC07_STATUS" = "CLOSED,STOCK_INSUFFICIENT" ] \
+  && ok "库存不足订单已 CLOSED 并记录原因" || bad "失败订单状态异常：$TC07_STATUS"
+TC07_POSITIVE_AFTER=$(pg_query inventory "SELECT available||','||reserved FROM stocks WHERE sku_id='10001-1'")
+TC07_ZERO_AFTER=$(pg_query inventory "SELECT available||','||reserved FROM stocks WHERE sku_id='10002-1'")
+TC07_RESERVATIONS=$(pg_query inventory "SELECT count(*) FROM stock_reservations WHERE order_id='${TC07_ORDER_ID}'")
+[ "$TC07_POSITIVE_AFTER" = "${TC07_POSITIVE_BEFORE},${TC07_POSITIVE_RESERVED_BEFORE}" ] \
+  && [ "$TC07_ZERO_AFTER" = "0,${TC07_ZERO_RESERVED}" ] && [ "$TC07_RESERVATIONS" = "0" ] \
+  && ok "多 SKU 任一不足时库存与预占整批回滚" || bad "存在部分扣减或脏预占：positive=${TC07_POSITIVE_BEFORE},${TC07_POSITIVE_RESERVED_BEFORE}→${TC07_POSITIVE_AFTER} zero=$TC07_ZERO_AFTER reservations=$TC07_RESERVATIONS"
+
+if wait_order_outbox "$TC07_ORDER_ID" "novashop.order.order.closed.v1"; then
+  ok "库存不足 order.closed Outbox 已投递"
+else
+  bad "order.closed Outbox 未及时投递"
+fi
+[ "$(kafka_has_order novashop.order.order.closed.v1 "$TC07_ORDER_ID")" = "True" ] \
+  && ok "Kafka 中可见 STOCK_INSUFFICIENT 关单事件" || bad "Kafka 未查到 order.closed"
+TC07_REPLAY=$(curl -s -X POST "$BASE/orders" -H "Authorization: Bearer $ORDER_AT" \
+  -H "Idempotency-Key: $TC07_KEY" -H 'Content-Type: application/json' -d "$TC07_BODY")
+[ "$(json_get "$TC07_REPLAY" "d['code']")" = "INV-4001" ] \
+  && ok "库存不足同键重放保持原 409，不重复建单" || bad "失败订单重放异常：$TC07_REPLAY"
+
+cleanup_order "$TC07_ORDER_ID"
+pg_query inventory "UPDATE stocks SET available=${TC07_ZERO_BEFORE} WHERE sku_id='10002-1'" >/dev/null
+TC07_RESTORED=$(pg_query inventory "SELECT available FROM stocks WHERE sku_id='10002-1'")
+[ "$TC07_RESTORED" = "$TC07_ZERO_BEFORE" ] \
+  && ok "零库存测试数据已恢复" || bad "库存恢复失败：$TC07_RESTORED"
+
+echo ""
+echo "TC-07 结果：PASS=${pass}  FAIL=${fail}（累计，含 TC-01～TC-06）"
+echo "==================================================================="
+echo "TC-08..TC-15: NOT IMPLEMENTED"
 cat <<'EOF'
   待各服务垂直切片落地后实现：
-  - order 下单 Saga + 幂等          → TC-05 / TC-06 / TC-07
   - payment 回调验签 + 幂等         → TC-08 / TC-09
   - 限流 / 熔断                     → TC-10 / TC-11
   - notification 事件消费           → TC-12
@@ -475,5 +670,5 @@ if [ "$fail" -gt 0 ]; then
   echo "RESULT: FAIL"
   exit 40
 fi
-echo "RESULT: PASS (TC-01 identity + TC-02 catalog + TC-03 search + TC-04 cart verified, TC-05..TC-15 not implemented)"
+echo "RESULT: PASS (TC-01..TC-07 verified, TC-08..TC-15 not implemented)"
 exit 0

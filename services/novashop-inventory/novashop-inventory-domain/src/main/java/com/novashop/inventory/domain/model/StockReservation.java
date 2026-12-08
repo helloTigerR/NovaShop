@@ -1,34 +1,53 @@
 package com.novashop.inventory.domain.model;
 
+import lombok.AllArgsConstructor;
 import lombok.Getter;
 
 import java.time.Instant;
+import java.util.List;
 
-/** 库存预占记录值对象。 */
+/** 库存预占聚合，包含规范化后的全部 SKU 明细。 */
 @Getter
 public class StockReservation {
 
     private final String reservationId;
     private final String orderId;
-    private final String skuId;
-    private final int quantity;
-    private StockReservationStatus status;
+    private final List<Item> items;
+    private final String requestHash;
+    private final StockReservationStatus status;
     private final Instant createdAt;
+    private final Instant expireAt;
 
-    public StockReservation(String reservationId, String orderId, String skuId, int quantity, Instant createdAt) {
+    public StockReservation(String reservationId, String orderId, List<Item> items, String requestHash,
+                            Instant createdAt, Instant expireAt) {
+        this(reservationId, orderId, items, requestHash, StockReservationStatus.RESERVED, createdAt, expireAt);
+    }
+
+    private StockReservation(String reservationId, String orderId, List<Item> items, String requestHash,
+                             StockReservationStatus status, Instant createdAt, Instant expireAt) {
         this.reservationId = reservationId;
         this.orderId = orderId;
-        this.skuId = skuId;
-        this.quantity = quantity;
-        this.status = StockReservationStatus.RESERVED;
+        this.items = List.copyOf(items);
+        this.requestHash = requestHash;
+        this.status = status;
         this.createdAt = createdAt;
+        this.expireAt = expireAt;
     }
 
-    public void release() {
-        this.status = StockReservationStatus.RELEASED;
+    public static StockReservation reconstitute(String reservationId, String orderId, List<Item> items,
+                                                String requestHash, StockReservationStatus status,
+                                                Instant createdAt, Instant expireAt) {
+        return new StockReservation(reservationId, orderId, items, requestHash, status, createdAt, expireAt);
     }
 
-    public void deduct() {
-        this.status = StockReservationStatus.DEDUCTED;
+    public boolean hasSameRequest(String otherRequestHash) {
+        return requestHash.equals(otherRequestHash);
+    }
+
+    @Getter
+    @AllArgsConstructor
+    public static class Item {
+        private String skuId;
+        private int quantity;
     }
 }

@@ -1,42 +1,69 @@
 package com.novashop.order.infrastructure.repository;
 
 import com.novashop.order.domain.model.Order;
+import com.novashop.order.domain.repository.OrderAlreadyExistsException;
 import com.novashop.order.domain.repository.OrderRepository;
+import com.novashop.order.domain.repository.OrderVersionConflictException;
+import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Repository;
 
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
-import java.util.concurrent.ConcurrentHashMap;
 
-/**
- * 订单仓储内存实现（骨架阶段）。
- * 完整实现应基于 JPA/MyBatis，见 docs/06 §3。
- */
+/** local 内存仓储：唯一幂等键、乐观锁和快照复制语义与 JPA 对齐。 */
 @Repository
+@Profile("local")
 public class InMemoryOrderRepository implements OrderRepository {
 
-    private final Map<String, Order> store = new ConcurrentHashMap<>();
-    private final Map<String, String> idempotencyIndex = new ConcurrentHashMap<>(); // key=userId:idempotencyKey -> orderId
+    private final Map<String, Order> store = new HashMap<>();
+    private final Map<String, String> idempotencyIndex = new HashMap<>();
 
     @Override
-    public Order save(Order order) {
-        store.put(order.getOrderId(), order);
-        return order;
-    }
-
-    @Override
-    public Optional<Order> findById(String orderId) {
-        return Optional.ofNullable(store.get(orderId));
-    }
-
-    @Override
-    public Optional<Order> findByIdempotencyKey(String userId, String idempotencyKey) {
-        String key = userId + ":" + idempotencyKey;
-        String orderId = idempotencyIndex.get(key);
-        if (orderId == null) {
-            // 骨架阶段：首次写入幂等索引（实际应在事务内原子写入）
-            return Optional.empty();
+    public synchronized Order save(Order order) {
+        Order persisted = store.get(order.getOrderId());
+        if (persisted == null) {
+            String key = idempotencyKey(order.getUserId(), order.getIdempotencyKey());
+            if (idempotencyIndex.containsKey(key)) {
+                throw new OrderAlreadyExistsException();
+            }
+            persisted = copy(order, 0L);
+            store.put(order.getOrderId(), persisted);
+            idempotencyIndex.put(key, order.getOrderId());
+            return copy(persisted);
         }
-        return findById(orderId);
+        if (persisted.getVersion() != order.getVersion()) {
+            throw new OrderVersionConflictException();
+        }
+        persisted = copy(order, persisted.getVersion() + 1);
+        store.put(order.getOrderId(), persisted);
+        return copy(persisted);
+    }
+
+    @Override
+    public synchronized Optional<Order> findById(String orderId) {
+        return Optional.ofNullable(store.get(orderId)).map(InMemoryOrderRepository::copy);
+    }
+
+    @Override
+    public synchronized Optional<Order> findByIdempotencyKey(String userId, String idempotencyKey) {
+        String orderId = idempotencyIndex.get(idempotencyKey(userId, idempotencyKey));
+        return orderId == null ? Optional.empty() : findById(orderId);
+    }
+
+    private static String idempotencyKey(String userId, String key) {
+        return userId + "\0" + key;
+    }
+
+    private static Order copy(Order order) {
+        return copy(order, order.getVersion());
+    }
+
+    private static Order copy(Order order, long version) {
+        return Order.reconstitute(order.getOrderId(), order.getUserId(), order.getItems(),
+                order.getIdempotencyKey(), order.getRequestHash(), order.getAddressId(),
+                order.getRemark(), order.getTotalAmount(), order.getPayableAmount(),
+                order.getCurrency(), order.getCreatedAt(), order.getExpireAt(), order.getStatus(),
+                order.getReservationId(), order.getCloseReason(), version);
     }
 }

@@ -1,6 +1,7 @@
 package com.novashop.inventory.domain.repository;
 
 import com.novashop.inventory.domain.model.Stock;
+import com.novashop.inventory.domain.model.StockReservation;
 
 import java.util.Optional;
 
@@ -10,4 +11,9 @@ public interface StockRepository {
     Stock save(Stock stock);
 
     Optional<Stock> findBySkuId(String skuId);
+
+    /** 原子预占全部明细；同订单同请求幂等返回，异请求抛出冲突。 */
+    StockReservation reserve(StockReservation reservation);
+
+    Optional<StockReservation> findReservationByOrderId(String orderId);
 }

@@ -1,52 +1,105 @@
 package com.novashop.order.domain.model;
 
-import com.novashop.common.web.exception.BusinessException;
 import com.novashop.common.web.ErrorCode;
+import com.novashop.common.web.exception.BusinessException;
 import lombok.Getter;
 
 import java.time.Instant;
 import java.util.List;
 
-/**
- * 订单聚合根。
- * <p>
- * DDD 规则：状态变更必须通过领域方法（如 {@link #transition(OrderStatus)}），
- * 禁止外部直接 setStatus。价格快照在创建时固化，后续不可变。
- */
+/** 订单聚合根。价格和 SKU 名称在创建时固化，状态只能经状态机流转。 */
 @Getter
 public class Order {
 
     private final String orderId;
     private final String userId;
     private final List<OrderItem> items;
-    private OrderStatus status;
-    private final long totalAmount;      // 分
-    private final long payableAmount;    // 分
+    private final String idempotencyKey;
+    private final String requestHash;
+    private final String addressId;
+    private final String remark;
+    private final long totalAmount;
+    private final long payableAmount;
     private final String currency;
+    private final Instant createdAt;
     private final Instant expireAt;
+    private final long version;
 
-    public Order(String orderId, String userId, List<OrderItem> items, long payableAmount,
-                 String currency, Instant expireAt) {
+    private OrderStatus status;
+    private String reservationId;
+    private String closeReason;
+
+    public Order(String orderId, String userId, List<OrderItem> items,
+                 String idempotencyKey, String requestHash, String addressId, String remark,
+                 String currency, Instant createdAt, Instant expireAt) {
+        this(orderId, userId, items, idempotencyKey, requestHash, addressId, remark,
+                sum(items), sum(items), currency, createdAt, expireAt,
+                OrderStatus.CREATED, null, null, 0L);
+    }
+
+    private Order(String orderId, String userId, List<OrderItem> items,
+                  String idempotencyKey, String requestHash, String addressId, String remark,
+                  long totalAmount, long payableAmount, String currency,
+                  Instant createdAt, Instant expireAt, OrderStatus status,
+                  String reservationId, String closeReason, long version) {
         this.orderId = orderId;
         this.userId = userId;
         this.items = List.copyOf(items);
-        this.status = OrderStatus.CREATED;
-        this.totalAmount = items.stream().mapToLong(OrderItem::subtotalAmount).sum();
+        this.idempotencyKey = idempotencyKey;
+        this.requestHash = requestHash;
+        this.addressId = addressId;
+        this.remark = remark;
+        this.totalAmount = totalAmount;
         this.payableAmount = payableAmount;
         this.currency = currency;
+        this.createdAt = createdAt;
         this.expireAt = expireAt;
+        this.status = status;
+        this.reservationId = reservationId;
+        this.closeReason = closeReason;
+        this.version = version;
     }
 
-    /**
-     * 状态机流转单入口。非法流转抛出 {@link BusinessException} ORD-5001。
-     * 合法流转见 docs/05 §2.4。
-     */
+    /** 从持久化快照还原，不经过创建逻辑，也不改变已持久化状态。 */
+    public static Order reconstitute(String orderId, String userId, List<OrderItem> items,
+                                     String idempotencyKey, String requestHash,
+                                     String addressId, String remark, long totalAmount,
+                                     long payableAmount, String currency, Instant createdAt,
+                                     Instant expireAt, OrderStatus status, String reservationId,
+                                     String closeReason, long version) {
+        return new Order(orderId, userId, items, idempotencyKey, requestHash, addressId, remark,
+                totalAmount, payableAmount, currency, createdAt, expireAt, status,
+                reservationId, closeReason, version);
+    }
+
+    public void markStockReserved(String reservationId) {
+        if (reservationId == null || reservationId.isBlank()) {
+            throw new IllegalArgumentException("reservationId 不能为空");
+        }
+        transition(OrderStatus.STOCK_RESERVED);
+        this.reservationId = reservationId;
+    }
+
+    public void close(String reason) {
+        transition(OrderStatus.CLOSED);
+        this.closeReason = reason;
+    }
+
+    /** 状态机流转单入口。非法流转抛出 ORD-5001。 */
     public void transition(OrderStatus target) {
         if (!canTransition(this.status, target)) {
             throw new BusinessException(ErrorCode.ORDER_INVALID_STATE,
                     String.format("订单状态 %s 不允许流转到 %s", this.status, target));
         }
         this.status = target;
+    }
+
+    private static long sum(List<OrderItem> items) {
+        long total = 0L;
+        for (OrderItem item : items) {
+            total = Math.addExact(total, item.subtotalAmount());
+        }
+        return total;
     }
 
     private boolean canTransition(OrderStatus from, OrderStatus to) {
@@ -57,7 +110,7 @@ public class Order {
             case PAID -> to == OrderStatus.FULFILLING || to == OrderStatus.REFUNDING;
             case FULFILLING -> to == OrderStatus.COMPLETED;
             case REFUNDING -> to == OrderStatus.CLOSED;
-            case COMPLETED, CLOSED -> false; // 终态
+            case COMPLETED, CLOSED -> false;
         };
     }
 }
