@@ -80,36 +80,59 @@ public class OpenSearchSearchRepository implements SearchRepository {
 
     private String buildQuery(SearchCriteria c) {
         ObjectNode root = objectMapper.createObjectNode();
+        putPaging(root, c);
+
+        ObjectNode bool = root.putObject("query").putObject("bool");
+        putKeywordClause(bool, c);
+        putFilters(bool, c);
+
+        putSort(root, c);
+        putSearchAfter(root, c);
+        root.putObject("highlight").putObject("fields").putObject("title");
+        return root.toString();
+    }
+
+    private void putPaging(ObjectNode root, SearchCriteria c) {
         root.put("from", c.getFrom());
         root.put("size", c.getSize());
         root.put("track_total_hits", true);
+    }
 
-        ObjectNode bool = root.putObject("query").putObject("bool");
+    private void putKeywordClause(ObjectNode bool, SearchCriteria c) {
         ArrayNode must = bool.putArray("must");
-        if (c.getKeyword() != null && !c.getKeyword().isBlank()) {
-            // 标题相关度检索；standard analyzer 对 CJK 按单字切分，支持中文关键词
-            must.addObject().putObject("match").putObject("title")
-                    .put("query", c.getKeyword())
-                    .put("operator", "and");
-        } else {
+        if (c.getKeyword() == null || c.getKeyword().isBlank()) {
             must.addObject().putObject("match_all");
+            return;
         }
+        // 标题相关度检索；standard analyzer 对 CJK 按单字切分，支持中文关键词
+        must.addObject().putObject("match").putObject("title")
+                .put("query", c.getKeyword())
+                .put("operator", "and");
+    }
 
+    private void putFilters(ObjectNode bool, SearchCriteria c) {
         ArrayNode filter = bool.putArray("filter");
         filter.addObject().putObject("term").put("status", "ON_SALE");
         if (c.getCategoryId() != null && !c.getCategoryId().isBlank()) {
             filter.addObject().putObject("term").put("categoryId", c.getCategoryId());
         }
-        if (c.getMinPrice() != null || c.getMaxPrice() != null) {
-            ObjectNode range = filter.addObject().putObject("range").putObject("priceAmount");
-            if (c.getMinPrice() != null) {
-                range.put("gte", c.getMinPrice());
-            }
-            if (c.getMaxPrice() != null) {
-                range.put("lte", c.getMaxPrice());
-            }
-        }
+        putPriceRange(filter, c);
+    }
 
+    private void putPriceRange(ArrayNode filter, SearchCriteria c) {
+        if (c.getMinPrice() == null && c.getMaxPrice() == null) {
+            return;
+        }
+        ObjectNode range = filter.addObject().putObject("range").putObject("priceAmount");
+        if (c.getMinPrice() != null) {
+            range.put("gte", c.getMinPrice());
+        }
+        if (c.getMaxPrice() != null) {
+            range.put("lte", c.getMaxPrice());
+        }
+    }
+
+    private void putSort(ObjectNode root, SearchCriteria c) {
         ArrayNode sort = root.putArray("sort");
         switch (c.getSort() == null ? "relevance" : c.getSort()) {
             case "price_asc" -> sort.addObject().putObject("priceAmount").put("order", "asc");
@@ -120,16 +143,16 @@ public class OpenSearchSearchRepository implements SearchRepository {
         }
         // 稳定的次级排序键，保证分页与 search_after 一致性
         sort.addObject().putObject("productId").put("order", "desc");
+    }
 
-        if (c.getSearchAfter() != null && !c.getSearchAfter().isBlank()) {
-            ArrayNode after = root.putArray("search_after");
-            for (String v : c.getSearchAfter().split(",")) {
-                after.add(v);
-            }
+    private void putSearchAfter(ObjectNode root, SearchCriteria c) {
+        if (c.getSearchAfter() == null || c.getSearchAfter().isBlank()) {
+            return;
         }
-
-        root.putObject("highlight").putObject("fields").putObject("title");
-        return root.toString();
+        ArrayNode after = root.putArray("search_after");
+        for (String v : c.getSearchAfter().split(",")) {
+            after.add(v);
+        }
     }
 
     private SearchResult toResult(JsonNode response) {
