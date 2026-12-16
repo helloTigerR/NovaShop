@@ -4,6 +4,7 @@ import com.novashop.common.web.ErrorCode;
 import com.novashop.common.web.exception.BusinessException;
 import com.novashop.payment.api.dto.PaymentView;
 import com.novashop.payment.application.command.RefundPaymentCommand;
+import com.novashop.payment.application.service.PaymentViewMapper;
 import com.novashop.payment.domain.model.Payment;
 import com.novashop.payment.domain.model.PaymentStatus;
 import com.novashop.payment.domain.repository.PaymentRepository;
@@ -30,14 +31,6 @@ public class RefundPaymentHandler {
     }
 
     public static PaymentView toView(Payment p) {
-        return PaymentView.builder()
-                .paymentId(p.getPaymentId())
-                .orderId(p.getOrderId())
-                .amount(p.getAmount())
-                .currency(p.getCurrency())
-                .channel(p.getChannel())
-                .status(p.getStatus())
-                .createdAt(p.getCreatedAt())
-                .build();
+        return PaymentViewMapper.toView(p);
     }
 }

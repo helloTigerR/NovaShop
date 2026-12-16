@@ -98,6 +98,34 @@ public class JpaStockRepository implements StockRepository {
         });
     }
 
+    @Override
+    public boolean deductByOrderId(String orderId) {
+        return transactionTemplate.execute(status -> deductInTransaction(orderId));
+    }
+
+    private boolean deductInTransaction(String orderId) {
+        Optional<StockReservation> existing = findReservationByOrderId(orderId);
+        if (existing.isEmpty()) {
+            return false;
+        }
+        StockReservation reservation = existing.get();
+        if (reservation.getStatus() == StockReservationStatus.DEDUCTED) {
+            // 幂等：已扣减，直接返回且不改库存。
+            return true;
+        }
+        reservation.getItems().stream()
+                .sorted(Comparator.comparing(StockReservation.Item::getSkuId))
+                .forEach(item -> {
+                    if (stockJpa.deduct(item.getSkuId(), item.getQuantity()) != 1) {
+                        // 不应发生：预占存在但 reserved 不足；抛异常回滚整个事务。
+                        throw new IllegalStateException(
+                                "扣减库存失败，SKU " + item.getSkuId() + " 预占数量不足");
+                    }
+                });
+        reservationJpa.markDeducted(reservation.getReservationId());
+        return true;
+    }
+
     private static StockReservation resolveReplay(StockReservation requested, StockReservation existing) {
         if (!existing.hasSameRequest(requested.getRequestHash())) {
             throw new StockReservationConflictException(requested.getOrderId());

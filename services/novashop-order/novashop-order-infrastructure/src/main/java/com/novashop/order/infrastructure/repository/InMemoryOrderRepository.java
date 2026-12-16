@@ -64,6 +64,7 @@ public class InMemoryOrderRepository implements OrderRepository {
                 order.getIdempotencyKey(), order.getRequestHash(), order.getAddressId(),
                 order.getRemark(), order.getTotalAmount(), order.getPayableAmount(),
                 order.getCurrency(), order.getCreatedAt(), order.getExpireAt(), order.getStatus(),
-                order.getReservationId(), order.getCloseReason(), version);
+                order.getReservationId(), order.getCloseReason(), order.getPaymentId(),
+                order.getPaidAt(), version);
     }
 }

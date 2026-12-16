@@ -4,11 +4,16 @@ import com.novashop.common.id.SnowflakeIdGenerator;
 import com.novashop.common.time.ClockProvider;
 import com.novashop.common.web.ErrorCode;
 import com.novashop.common.web.exception.BusinessException;
+import com.novashop.inventory.application.DeductStockResult;
+import com.novashop.inventory.application.command.DeductStockCommand;
 import com.novashop.inventory.application.command.ReserveStockCommand;
+import com.novashop.inventory.application.handler.DeductStockHandler;
 import com.novashop.inventory.application.handler.ReserveStockHandler;
 import com.novashop.inventory.domain.model.StockReservation;
 import com.novashop.inventory.domain.model.StockReservationConflictException;
 import com.novashop.inventory.infrastructure.repository.InMemoryStockRepository;
+import com.novashop.inventory.v1.DeductStockRequest;
+import com.novashop.inventory.v1.DeductStockResponse;
 import com.novashop.inventory.v1.ReleaseStockRequest;
 import com.novashop.inventory.v1.ReleaseStockResponse;
 import com.novashop.inventory.v1.ReserveStockRequest;
@@ -27,6 +32,7 @@ import java.time.ZoneOffset;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
@@ -37,12 +43,14 @@ import static org.mockito.Mockito.when;
 class InventoryGrpcServiceTest {
 
     private ReserveStockHandler handler;
+    private DeductStockHandler deductHandler;
     private InventoryGrpcService service;
 
     @BeforeEach
     void setUp() {
         handler = mock(ReserveStockHandler.class);
-        service = new InventoryGrpcService(handler);
+        deductHandler = mock(DeductStockHandler.class);
+        service = new InventoryGrpcService(handler, deductHandler);
     }
 
     @Test
@@ -102,8 +110,10 @@ class InventoryGrpcServiceTest {
         InMemoryStockRepository repository = new InMemoryStockRepository();
         SnowflakeIdGenerator idGenerator = mock(SnowflakeIdGenerator.class);
         when(idGenerator.nextIdString()).thenReturn("reservation-1", "reservation-2", "reservation-3");
-        InventoryGrpcService recoveringService = new InventoryGrpcService(new ReserveStockHandler(repository,
-                idGenerator, new ClockProvider(Clock.fixed(now, ZoneOffset.UTC))));
+        InventoryGrpcService recoveringService = new InventoryGrpcService(
+                new ReserveStockHandler(repository, idGenerator,
+                        new ClockProvider(Clock.fixed(now, ZoneOffset.UTC))),
+                new DeductStockHandler(repository));
         RecordingObserver<ReserveStockResponse> initial = new RecordingObserver<>();
         RecordingObserver<ReserveStockResponse> replay = new RecordingObserver<>();
         RecordingObserver<ReserveStockResponse> changed = new RecordingObserver<>();
@@ -132,6 +142,67 @@ class InventoryGrpcServiceTest {
 
         StatusRuntimeException error = (StatusRuntimeException) observer.error;
         assertEquals(Status.UNIMPLEMENTED.getCode(), error.getStatus().getCode());
+    }
+
+    @Test
+    void deductStockReturnsDeductedTrueAndPassesOrderId() {
+        when(deductHandler.handle(any())).thenReturn(new DeductStockResult(true));
+        RecordingObserver<DeductStockResponse> observer = new RecordingObserver<>();
+
+        service.deductStock(DeductStockRequest.newBuilder().setOrderId("order-1").build(), observer);
+
+        ArgumentCaptor<DeductStockCommand> command = ArgumentCaptor.forClass(DeductStockCommand.class);
+        verify(deductHandler).handle(command.capture());
+        assertEquals("order-1", command.getValue().getOrderId());
+        assertTrue(observer.value.getDeducted());
+        assertTrue(observer.completed);
+        assertNull(observer.error);
+    }
+
+    @Test
+    void deductStockReturnsDeductedFalseWhenNoReservation() {
+        when(deductHandler.handle(any())).thenReturn(new DeductStockResult(false));
+        RecordingObserver<DeductStockResponse> observer = new RecordingObserver<>();
+
+        service.deductStock(DeductStockRequest.newBuilder().setOrderId("order-1").build(), observer);
+
+        assertFalse(observer.value.getDeducted());
+        assertNull(observer.error);
+    }
+
+    @Test
+    void deductStockEndToEndReducesReservedAndIsIdempotent() {
+        Instant now = Instant.parse("2026-12-09T00:00:00Z");
+        InMemoryStockRepository repository = new InMemoryStockRepository();
+        SnowflakeIdGenerator idGenerator = mock(SnowflakeIdGenerator.class);
+        when(idGenerator.nextIdString()).thenReturn("reservation-1");
+        InventoryGrpcService realService = new InventoryGrpcService(
+                new ReserveStockHandler(repository, idGenerator,
+                        new ClockProvider(Clock.fixed(now, ZoneOffset.UTC))),
+                new DeductStockHandler(repository));
+        RecordingObserver<ReserveStockResponse> reserved = new RecordingObserver<>();
+        RecordingObserver<DeductStockResponse> first = new RecordingObserver<>();
+        RecordingObserver<DeductStockResponse> replay = new RecordingObserver<>();
+        RecordingObserver<DeductStockResponse> missing = new RecordingObserver<>();
+
+        realService.reserveStock(ReserveStockRequest.newBuilder()
+                .setOrderId("order-1")
+                .addItems(StockItem.newBuilder().setSkuId("10001-1").setQuantity(2))
+                .setExpireSeconds(1800)
+                .build(), reserved);
+        realService.deductStock(DeductStockRequest.newBuilder().setOrderId("order-1").build(), first);
+        realService.deductStock(DeductStockRequest.newBuilder().setOrderId("order-1").build(), replay);
+        realService.deductStock(DeductStockRequest.newBuilder().setOrderId("order-missing").build(), missing);
+
+        assertNull(reserved.error);
+        assertNull(first.error);
+        assertNull(replay.error);
+        assertNull(missing.error);
+        assertTrue(first.value.getDeducted());
+        assertTrue(replay.value.getDeducted());
+        assertFalse(missing.value.getDeducted());
+        assertEquals(998, repository.findBySkuId("10001-1").orElseThrow().getAvailableQuantity());
+        assertEquals(0, repository.findBySkuId("10001-1").orElseThrow().getReservedQuantity());
     }
 
     private static ReserveStockRequest reserveRequest(long expireSeconds, int quantity) {

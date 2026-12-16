@@ -299,6 +299,18 @@ class CreateOrderHandlerTest {
         }
 
         @Override
+        public Order markPaying(Order order) {
+            return repository.save(order);
+        }
+
+        @Override
+        public Order markPaid(Order order, OutboxItem outboxEvent) {
+            Order saved = repository.save(order);
+            events.add(outboxEvent);
+            return saved;
+        }
+
+        @Override
         public Order closeForInsufficientStock(Order order, OutboxItem closedEvent) {
             if (closeConflictState != null) {
                 Order current;
@@ -358,7 +370,8 @@ class CreateOrderHandlerTest {
                     order.getIdempotencyKey(), order.getRequestHash(), order.getAddressId(),
                     order.getRemark(), order.getTotalAmount(), order.getPayableAmount(),
                     order.getCurrency(), order.getCreatedAt(), order.getExpireAt(), order.getStatus(),
-                    order.getReservationId(), order.getCloseReason(), version);
+                    order.getReservationId(), order.getCloseReason(), order.getPaymentId(),
+                    order.getPaidAt(), version);
         }
     }
 }

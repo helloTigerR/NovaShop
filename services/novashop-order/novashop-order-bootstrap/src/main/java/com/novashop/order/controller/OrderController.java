@@ -4,9 +4,12 @@ import com.novashop.common.web.ApiResponse;
 import com.novashop.order.api.dto.CreateOrderRequest;
 import com.novashop.order.api.dto.OrderDetailResponse;
 import com.novashop.order.api.dto.OrderResponse;
+import com.novashop.order.api.dto.PaymentIntentView;
 import com.novashop.order.application.command.CreateOrderCommand;
+import com.novashop.order.application.command.PayOrderCommand;
 import com.novashop.order.application.handler.CreateOrderHandler;
 import com.novashop.order.application.handler.GetOrderHandler;
+import com.novashop.order.application.handler.PayOrderHandler;
 import com.novashop.order.application.port.OrderAuthenticator;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -32,6 +35,7 @@ public class OrderController {
     private final OrderAuthenticator authenticator;
     private final CreateOrderHandler createOrderHandler;
     private final GetOrderHandler getOrderHandler;
+    private final PayOrderHandler payOrderHandler;
 
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
@@ -62,5 +66,15 @@ public class OrderController {
             @PathVariable String orderId) {
         String userId = authenticator.authenticate(authorization);
         return ApiResponse.ok(getOrderHandler.handle(userId, orderId));
+    }
+
+    @PostMapping("/{orderId}/pay")
+    @ResponseStatus(HttpStatus.CREATED)
+    public ApiResponse<PaymentIntentView> payOrder(
+            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
+            @PathVariable String orderId) {
+        String userId = authenticator.authenticate(authorization);
+        return ApiResponse.ok(payOrderHandler.handle(PayOrderCommand.builder()
+                .orderId(orderId).userId(userId).build()));
     }
 }

@@ -12,7 +12,7 @@
 
     <artifactId>novashop-grpc-contracts</artifactId>
     <name>novashop-grpc-contracts</name>
-    <description>NovaShop catalog 与 inventory gRPC Java 契约，由仓库 proto 生成</description>
+    <description>NovaShop catalog、inventory 与 payment gRPC Java 契约，由仓库 proto 生成</description>
 
     <dependencies>
         <dependency>
@@ -50,6 +50,7 @@
                     <includes>
                         <include>catalog/v1/catalog.proto</include>
                         <include>inventory/v1/inventory.proto</include>
+                        <include>payment/v1/payment.proto</include>
                     </includes>
                     <protocArtifact>com.google.protobuf:protoc:${protoc.version}:exe:${os.detected.classifier}</protocArtifact>
                     <pluginId>grpc-java</pluginId>

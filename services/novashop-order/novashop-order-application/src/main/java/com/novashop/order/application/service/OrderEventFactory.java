@@ -18,6 +18,7 @@ public class OrderEventFactory {
 
     public static final String ORDER_CREATED = "novashop.order.order.created.v1";
     public static final String ORDER_CLOSED = "novashop.order.order.closed.v1";
+    public static final String ORDER_PAID = "novashop.order.order.paid.v1";
 
     private static final char[] ULID_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ".toCharArray();
     private static final SecureRandom RANDOM = new SecureRandom();
@@ -53,6 +54,17 @@ public class OrderEventFactory {
         data.put("reason", order.getCloseReason());
         data.put("closedAt", occurredAt.toString());
         return event(order, ORDER_CLOSED, occurredAt, data);
+    }
+
+    public OutboxItem orderPaid(Order order, Instant occurredAt) {
+        Map<String, Object> data = new LinkedHashMap<>();
+        data.put("orderId", order.getOrderId());
+        data.put("userId", order.getUserId());
+        data.put("paymentId", order.getPaymentId());
+        data.put("payableAmount", order.getPayableAmount());
+        data.put("currency", order.getCurrency());
+        data.put("paidAt", occurredAt.toString());
+        return event(order, ORDER_PAID, occurredAt, data);
     }
 
     private OutboxItem event(Order order, String eventType, Instant occurredAt, Map<String, Object> data) {

@@ -19,6 +19,7 @@ public class OrderDetailResponse {
     private List<Item> items;
     private Instant createdAt;
     private Instant expireAt;
+    private Instant paidAt;
 
     @Data
     @Builder

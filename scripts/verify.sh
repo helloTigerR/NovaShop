@@ -8,8 +8,8 @@
 #   L2 进程与探针 — 真实校验
 #   L3 依赖连通   — 真实校验（PG / Redis / Kafka / OpenSearch）
 #   L4 配置与安全 — SKIPPED：骨架无 Nacos 配置加载与 config-version，待垂直切片 + M4
-#   L5 业务可用   — identity / catalog / search / cart / checkout 垂直切片真实校验；
-#                   其余服务仍为骨架，业务用例 TC-08..TC-15 未启用
+#   L5 业务可用   — identity / catalog / search / cart / checkout / payment 垂直切片真实校验；
+#                   其余服务仍为骨架，业务用例 TC-10..TC-15 未启用
 # 任一级（L1-L3）失败即停止并输出诊断（docs/08 §6）。
 # 退出码：0 = L1-L3 全通过；30 = 校验失败。
 # =============================================================================
@@ -325,10 +325,75 @@ else
   fail=1
 fi
 
+# --- payment：发起支付 + HMAC 回调 → 支付成功 + 订单 PAID + 库存扣减，完成后清理 ---
+L5_PAY_SECRET="${PAYMENT_HMAC_SECRET:-dev-mock-secret}"
+if [ -f "$ENV_FILE" ]; then
+  while IFS='=' read -r key value; do
+    [ "$key" = "PAYMENT_HMAC_SECRET" ] && L5_PAY_SECRET="$value"
+  done < "$ENV_FILE"
+fi
+l5_sign() {
+  printf '%s' "${1}|${2}|${3}" | openssl dgst -sha256 -hmac "$L5_PAY_SECRET" 2>/dev/null | awk '{print $NF}'
+}
+L5_PAY_KEY="verify-pay-$(date +%s)-000000000001"
+L5_PAY_BODY='{"items":[{"skuId":"10001-1","quantity":1}],"addressId":"90001","couponId":null,"remark":"verify L5 payment"}'
+L5_PAY_BEFORE=$(l5_pg inventory "SELECT available FROM stocks WHERE sku_id='10001-1'")
+L5_PAY_CREATE=$(curl -s --max-time 15 -X POST "$L5_BASE/orders" \
+  -H "Authorization: Bearer $L5_AT" -H "Idempotency-Key: $L5_PAY_KEY" \
+  -H 'Content-Type: application/json' -d "$L5_PAY_BODY" 2>/dev/null)
+L5_PAY_ORDER_ID=$(python3 -c "import sys,json; print(json.load(sys.stdin)['data']['orderId'])" 2>/dev/null <<<"$L5_PAY_CREATE")
+[ -z "$L5_PAY_ORDER_ID" ] && L5_PAY_ORDER_ID=$(l5_pg order "SELECT order_id FROM orders WHERE user_id='${L5_USER_ID}' AND idempotency_key='${L5_PAY_KEY}'")
+L5_PAYMENT_ID=""
+L5_PAY_OK=1
+if [ -n "$L5_PAY_ORDER_ID" ]; then
+  L5_PAY_RESP=$(curl -s --max-time 15 -X POST "$L5_BASE/orders/$L5_PAY_ORDER_ID/pay" -H "Authorization: Bearer $L5_AT" 2>/dev/null)
+  L5_PAYMENT_ID=$(python3 -c "import sys,json; print(json.load(sys.stdin)['data']['paymentId'])" 2>/dev/null <<<"$L5_PAY_RESP")
+fi
+if [ -n "$L5_PAYMENT_ID" ]; then
+  L5_PAY_TS=$(date +%s)
+  L5_PAY_NONCE="verify-${L5_PAY_TS}-${RANDOM}"
+  L5_PAY_CB_BODY="{\"channelTxnId\":\"verify-txn-${L5_PAY_TS}\",\"paymentId\":\"$L5_PAYMENT_ID\",\"amount\":9950,\"currency\":\"CNY\",\"status\":\"SUCCESS\",\"paidAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
+  L5_PAY_SIG=$(l5_sign "$L5_PAY_TS" "$L5_PAY_NONCE" "$L5_PAY_CB_BODY")
+  curl -s --max-time 15 -o /dev/null -X POST "$L5_BASE/payments/callback/MOCK" \
+    -H "X-Timestamp: $L5_PAY_TS" -H "X-Nonce: $L5_PAY_NONCE" -H "X-Signature: $L5_PAY_SIG" \
+    -H 'Content-Type: application/json' -d "$L5_PAY_CB_BODY" 2>/dev/null
+  for ((i=0; i<40; i++)); do
+    [ "$(l5_pg order "SELECT status FROM orders WHERE order_id='${L5_PAY_ORDER_ID}'")" = "PAID" ] && break
+    sleep 0.5
+  done
+  L5_PAY_STATUS=$(l5_pg payment "SELECT status FROM payments WHERE payment_id='${L5_PAYMENT_ID}'")
+  L5_PAY_ORD=$(l5_pg order "SELECT status FROM orders WHERE order_id='${L5_PAY_ORDER_ID}'")
+  L5_PAY_RESERVED=$(l5_pg inventory "SELECT reserved FROM stocks WHERE sku_id='10001-1'")
+  L5_PAY_AFTER=$(l5_pg inventory "SELECT available FROM stocks WHERE sku_id='10001-1'")
+  if [ "$L5_PAY_STATUS" != "SUCCEEDED" ] || [ "$L5_PAY_ORD" != "PAID" ] \
+      || [ "$L5_PAY_RESERVED" != "0" ] || [ "$L5_PAY_AFTER" != "$((L5_PAY_BEFORE - 1))" ]; then
+    L5_PAY_OK=0
+    echo "  payment FAIL: status=$L5_PAY_STATUS order=$L5_PAY_ORD reserved=$L5_PAY_RESERVED available=${L5_PAY_BEFORE}→${L5_PAY_AFTER}"
+    echo "  诊断：docker compose --env-file deploy/compose/.env -f $COMPOSE_FILE logs --tail=100 payment order inventory"
+    fail=1
+  fi
+else
+  L5_PAY_OK=0
+  echo "  payment FAIL: create=$L5_PAY_CREATE pay=$L5_PAY_RESP"
+  fail=1
+fi
+if [ -n "$L5_PAY_ORDER_ID" ]; then
+  l5_pg inventory "UPDATE stocks s SET available=s.available+i.quantity FROM stock_reservation_items i JOIN stock_reservations r ON r.reservation_id=i.reservation_id WHERE r.order_id='${L5_PAY_ORDER_ID}' AND s.sku_id=i.sku_id" >/dev/null
+  l5_pg inventory "DELETE FROM stock_reservation_items WHERE reservation_id IN (SELECT reservation_id FROM stock_reservations WHERE order_id='${L5_PAY_ORDER_ID}')" >/dev/null
+  l5_pg inventory "DELETE FROM stock_reservations WHERE order_id='${L5_PAY_ORDER_ID}'" >/dev/null
+  [ -n "$L5_PAYMENT_ID" ] && l5_pg payment "DELETE FROM outbox_event WHERE aggregate_id='${L5_PAYMENT_ID}'" >/dev/null
+  [ -n "$L5_PAYMENT_ID" ] && l5_pg payment "DELETE FROM payments WHERE payment_id='${L5_PAYMENT_ID}'" >/dev/null
+  l5_pg payment "DELETE FROM payment_callback_nonce WHERE channel='MOCK'" >/dev/null
+  l5_pg order "DELETE FROM outbox_event WHERE aggregate_id='${L5_PAY_ORDER_ID}'" >/dev/null
+  l5_pg order "DELETE FROM order_items WHERE order_id='${L5_PAY_ORDER_ID}'" >/dev/null
+  l5_pg order "DELETE FROM orders WHERE order_id='${L5_PAY_ORDER_ID}'" >/dev/null
+fi
+[ "$L5_PAY_OK" = "1" ] && L5_PASSED+=("payment=发起支付+HMAC回调+扣减+订单PAID")
+
 if [ ${#L5_PASSED[@]} -gt 0 ]; then
   echo "L5 业务可用        PASS   ${L5_PASSED[*]}"
-  echo "  其余服务（payment/notification/bff-web）仍为骨架，"
-  echo "  对应用例 TC-08..TC-15 未启用，详见 make e2e 输出。"
+  echo "  其余服务（notification/bff-web）仍为骨架，"
+  echo "  对应用例 TC-10..TC-15 未启用，详见 make e2e 输出。"
 else
   echo "L5 业务可用        FAIL"
 fi

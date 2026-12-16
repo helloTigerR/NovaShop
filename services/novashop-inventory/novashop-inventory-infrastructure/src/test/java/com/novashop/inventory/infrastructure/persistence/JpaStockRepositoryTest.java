@@ -20,7 +20,9 @@ import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
@@ -129,6 +131,69 @@ class JpaStockRepositoryTest {
         when(itemJpa.findByReservationIdOrderBySkuId("reservation-committed")).thenReturn(List.of());
 
         assertThrows(StockReservationConflictException.class, () -> repository.reserve(requested));
+    }
+
+    @Test
+    void deductByOrderIdUpdatesReservedInSortedOrderAndMarksDeducted() {
+        StockReservationJpaEntity reserved = entity("reservation-1", "order-1", "hash-1");
+        when(reservationJpa.findByOrderId("order-1")).thenReturn(Optional.of(reserved));
+        when(itemJpa.findByReservationIdOrderBySkuId("reservation-1")).thenReturn(List.of(
+                itemEntity("reservation-1", "10002-1", 1),
+                itemEntity("reservation-1", "10001-1", 2)));
+        when(stockJpa.deduct(anyString(), anyInt())).thenReturn(1);
+
+        boolean result = repository.deductByOrderId("order-1");
+
+        assertTrue(result);
+        InOrder updates = inOrder(stockJpa);
+        updates.verify(stockJpa).deduct("10001-1", 2);
+        updates.verify(stockJpa).deduct("10002-1", 1);
+        verify(reservationJpa).markDeducted("reservation-1");
+    }
+
+    @Test
+    void deductByOrderIdIsIdempotentWhenAlreadyDeducted() {
+        StockReservationJpaEntity deducted = entity("reservation-1", "order-1", "hash-1");
+        deducted.setStatus(StockReservationStatus.DEDUCTED.name());
+        when(reservationJpa.findByOrderId("order-1")).thenReturn(Optional.of(deducted));
+
+        boolean result = repository.deductByOrderId("order-1");
+
+        assertTrue(result);
+        verify(stockJpa, never()).deduct(anyString(), anyInt());
+        verify(reservationJpa, never()).markDeducted(anyString());
+    }
+
+    @Test
+    void deductByOrderIdMissingReturnsFalse() {
+        boolean result = repository.deductByOrderId("order-1");
+
+        assertFalse(result);
+        verify(stockJpa, never()).deduct(anyString(), anyInt());
+        verify(reservationJpa, never()).markDeducted(anyString());
+    }
+
+    @Test
+    void deductByOrderIdRollsBackWhenConditionalUpdateFails() {
+        StockReservationJpaEntity reserved = entity("reservation-1", "order-1", "hash-1");
+        when(reservationJpa.findByOrderId("order-1")).thenReturn(Optional.of(reserved));
+        when(itemJpa.findByReservationIdOrderBySkuId("reservation-1")).thenReturn(List.of(
+                itemEntity("reservation-1", "10001-1", 2),
+                itemEntity("reservation-1", "10002-1", 1)));
+        when(stockJpa.deduct("10001-1", 2)).thenReturn(1);
+        when(stockJpa.deduct("10002-1", 1)).thenReturn(0);
+
+        assertThrows(IllegalStateException.class, () -> repository.deductByOrderId("order-1"));
+
+        verify(reservationJpa, never()).markDeducted(anyString());
+    }
+
+    private static StockReservationItemJpaEntity itemEntity(String reservationId, String skuId, int quantity) {
+        StockReservationItemJpaEntity entity = new StockReservationItemJpaEntity();
+        entity.setReservationId(reservationId);
+        entity.setSkuId(skuId);
+        entity.setQuantity(quantity);
+        return entity;
     }
 
     private static StockReservation reservation(String reservationId, String orderId, String hash,

@@ -50,6 +50,20 @@ public class JpaOrderTransactionPort implements OrderTransactionPort {
     }
 
     @Override
+    public Order markPaying(Order order) {
+        return transactionTemplate.execute(status -> orderRepository.save(order));
+    }
+
+    @Override
+    public Order markPaid(Order order, OutboxItem outboxEvent) {
+        return transactionTemplate.execute(status -> {
+            Order saved = orderRepository.save(order);
+            outboxRepository.save(outboxEvent);
+            return saved;
+        });
+    }
+
+    @Override
     public Order closeForInsufficientStock(Order order, OutboxItem closedEvent) {
         return transactionTemplate.execute(status -> {
             Order saved = orderRepository.save(order);

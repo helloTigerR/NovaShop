@@ -15,6 +15,8 @@ public class PaymentView {
     private long amount;
     private String currency;
     private String channel;
+    private String channelTxnId;
     private PaymentStatus status;
     private Instant createdAt;
+    private Instant succeededAt;
 }

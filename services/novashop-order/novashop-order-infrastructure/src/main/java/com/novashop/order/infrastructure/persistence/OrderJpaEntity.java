@@ -54,6 +54,12 @@ public class OrderJpaEntity {
     @Column(name = "close_reason", length = 32)
     private String closeReason;
 
+    @Column(name = "payment_id", length = 32)
+    private String paymentId;
+
+    @Column(name = "paid_at")
+    private Instant paidAt;
+
     @Column(name = "created_at", nullable = false)
     private Instant createdAt;
 

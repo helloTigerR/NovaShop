@@ -40,6 +40,12 @@ public class StockReservation {
         return new StockReservation(reservationId, orderId, items, requestHash, status, createdAt, expireAt);
     }
 
+    /** 返回 status=DEDUCTED 的不可变副本，其余字段保持不变；用于扣减语义与测试。 */
+    public StockReservation deducted() {
+        return new StockReservation(reservationId, orderId, items, requestHash,
+                StockReservationStatus.DEDUCTED, createdAt, expireAt);
+    }
+
     public boolean hasSameRequest(String otherRequestHash) {
         return requestHash.equals(otherRequestHash);
     }

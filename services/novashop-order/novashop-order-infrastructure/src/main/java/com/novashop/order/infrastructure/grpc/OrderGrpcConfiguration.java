@@ -25,4 +25,12 @@ public class OrderGrpcConfiguration {
         channel.getState(true);
         return channel;
     }
+
+    @Bean(name = "paymentChannel", destroyMethod = "shutdown")
+    public ManagedChannel paymentChannel(
+            @Value("${novashop.grpc.payment-address}") String address) {
+        ManagedChannel channel = ManagedChannelBuilder.forTarget(address).usePlaintext().disableRetry().build();
+        channel.getState(true);
+        return channel;
+    }
 }

@@ -248,6 +248,7 @@ services:
       JWT_PUBLIC_KEY: ${JWT_PUBLIC_KEY}
       CATALOG_GRPC_ADDRESS: catalog:9090
       INVENTORY_GRPC_ADDRESS: inventory:9090
+      PAYMENT_GRPC_ADDRESS: payment:9090
     depends_on:
       postgres: { condition: service_healthy }
       redis: { condition: service_healthy }
@@ -255,6 +256,7 @@ services:
       init: { condition: service_completed_successfully }
       catalog: { condition: service_healthy }
       inventory: { condition: service_healthy }
+      payment: { condition: service_healthy }
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8081/actuator/health/readiness || exit 1"]
       interval: 5s
@@ -381,8 +383,9 @@ services:
   payment:
     <<: *app-base
     build:
-      context: ../../services
-      dockerfile: novashop-payment/Dockerfile
+      # 仓库根上下文：grpc-contracts 需读取 contracts/proto 生成 payment stub
+      context: ../..
+      dockerfile: services/novashop-payment/Dockerfile
     image: novashop/payment:${IMAGE_TAG:-1.0.0-local}
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:8087/actuator/health/readiness || exit 1"]

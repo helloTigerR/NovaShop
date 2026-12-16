@@ -5,6 +5,7 @@ import com.novashop.common.web.exception.BusinessException;
 import com.novashop.inventory.domain.model.Stock;
 import com.novashop.inventory.domain.model.StockReservation;
 import com.novashop.inventory.domain.model.StockReservationConflictException;
+import com.novashop.inventory.domain.model.StockReservationStatus;
 import com.novashop.inventory.domain.repository.StockRepository;
 import org.springframework.context.annotation.Profile;
 import org.springframework.stereotype.Repository;
@@ -70,5 +71,33 @@ public class InMemoryStockRepository implements StockRepository {
     @Override
     public Optional<StockReservation> findReservationByOrderId(String orderId) {
         return Optional.ofNullable(reservations.get(orderId));
+    }
+
+    @Override
+    public synchronized boolean deductByOrderId(String orderId) {
+        StockReservation existing = reservations.get(orderId);
+        if (existing == null) {
+            return false;
+        }
+        if (existing.getStatus() == StockReservationStatus.DEDUCTED) {
+            // 幂等：已扣减，直接返回且不改库存。
+            return true;
+        }
+        List<StockReservation.Item> items = existing.getItems().stream()
+                .sorted(Comparator.comparing(StockReservation.Item::getSkuId))
+                .toList();
+        for (StockReservation.Item item : items) {
+            Stock stock = store.get(item.getSkuId());
+            if (stock == null || stock.getReservedQuantity() < item.getQuantity()) {
+                // 不应发生：预占存在但 reserved 不足。
+                throw new IllegalStateException(
+                        "扣减库存失败，SKU " + item.getSkuId() + " 预占数量不足");
+            }
+        }
+        for (StockReservation.Item item : items) {
+            store.get(item.getSkuId()).deduct(item.getQuantity());
+        }
+        reservations.put(orderId, existing.deducted());
+        return true;
     }
 }

@@ -16,4 +16,10 @@ public interface StockRepository {
     StockReservation reserve(StockReservation reservation);
 
     Optional<StockReservation> findReservationByOrderId(String orderId);
+
+    /**
+     * 按订单扣减已预占库存（reserved → 0，available 不变），并将预占状态置为 DEDUCTED。
+     * 严格幂等：无预占返回 false；已为 DEDUCTED 返回 true 且不改库存。
+     */
+    boolean deductByOrderId(String orderId);
 }

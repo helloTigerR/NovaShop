@@ -65,6 +65,8 @@ public class JpaOrderRepository implements OrderRepository {
         entity.setRemark(order.getRemark());
         entity.setReservationId(order.getReservationId());
         entity.setCloseReason(order.getCloseReason());
+        entity.setPaymentId(order.getPaymentId());
+        entity.setPaidAt(order.getPaidAt());
         entity.setCreatedAt(order.getCreatedAt());
         entity.setExpireAt(order.getExpireAt());
         entity.setVersion(order.getVersion());
@@ -89,6 +91,7 @@ public class JpaOrderRepository implements OrderRepository {
                 entity.getRemark(), entity.getTotalAmount(), entity.getPayableAmount(),
                 entity.getCurrency(), entity.getCreatedAt(), entity.getExpireAt(),
                 OrderStatus.valueOf(entity.getStatus()), entity.getReservationId(),
-                entity.getCloseReason(), entity.getVersion());
+                entity.getCloseReason(), entity.getPaymentId(), entity.getPaidAt(),
+                entity.getVersion());
     }
 }

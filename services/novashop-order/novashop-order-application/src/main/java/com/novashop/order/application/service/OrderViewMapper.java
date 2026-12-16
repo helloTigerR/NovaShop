@@ -39,6 +39,7 @@ public final class OrderViewMapper {
                         .build()).collect(Collectors.toList()))
                 .createdAt(order.getCreatedAt())
                 .expireAt(order.getExpireAt())
+                .paidAt(order.getPaidAt())
                 .build();
     }
 }

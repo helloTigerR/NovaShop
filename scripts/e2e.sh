@@ -10,7 +10,9 @@
 #   TC-05 下单       — 已实现（catalog/inventory gRPC + JPA + Outbox + Kafka）
 #   TC-06 下单幂等   — 已实现（唯一约束 + 请求哈希 + 原单恢复预占）
 #   TC-07 库存不足   — 已实现（批量预占全回滚 + 订单 CLOSED + order.closed）
-#   TC-08..TC-15     — NOT IMPLEMENTED，待对应服务垂直切片落地。
+#   TC-08 支付回调   — 已实现（payment 垂直切片：gRPC + HMAC 验签 + 幂等 + 扣减）
+#   TC-09 回调幂等   — 已实现（同报文重放不重复扣减/不重复发事件）
+#   TC-10..TC-15     — NOT IMPLEMENTED，待对应服务垂直切片落地。
 #
 # 调用路径：宿主 → Nginx:80 → APISIX → 业务服务（真实用户路径，非直连容器）。
 # 退出码：0 = 已实现用例全部通过；40 = 有用例失败（docs/08 §3.1）。
@@ -65,6 +67,59 @@ cleanup_order() {
   pg_query inventory "UPDATE stocks s SET available=s.available+i.quantity,reserved=s.reserved-i.quantity FROM stock_reservation_items i JOIN stock_reservations r ON r.reservation_id=i.reservation_id WHERE r.order_id='${order_id}' AND r.status='RESERVED' AND s.sku_id=i.sku_id" >/dev/null
   pg_query inventory "DELETE FROM stock_reservation_items WHERE reservation_id IN (SELECT reservation_id FROM stock_reservations WHERE order_id='${order_id}')" >/dev/null
   pg_query inventory "DELETE FROM stock_reservations WHERE order_id='${order_id}'" >/dev/null
+  pg_query order "DELETE FROM outbox_event WHERE aggregate_id='${order_id}'" >/dev/null
+  pg_query order "DELETE FROM order_items WHERE order_id='${order_id}'" >/dev/null
+  pg_query order "DELETE FROM orders WHERE order_id='${order_id}'" >/dev/null
+}
+
+# ---- payment 垂直切片辅助 ----
+PAYMENT_HMAC_SECRET="${PAYMENT_HMAC_SECRET:-dev-mock-secret}"
+if [ -f deploy/compose/.env ]; then
+  while IFS='=' read -r key value; do
+    [ "$key" = "PAYMENT_HMAC_SECRET" ] && PAYMENT_HMAC_SECRET="$value"
+  done < deploy/compose/.env
+fi
+# 与 payment 服务约定一致：signingString = timestamp|nonce|rawBody，小写 hex HMAC-SHA256
+sign_callback() {
+  local ts="$1" nonce="$2" body="$3"
+  printf '%s' "${ts}|${nonce}|${body}" | openssl dgst -sha256 -hmac "$PAYMENT_HMAC_SECRET" 2>/dev/null | awk '{print $NF}'
+}
+wait_payment_outbox() {
+  local pid="$1"
+  for ((i=0; i<40; i++)); do
+    [ "$(pg_query payment "SELECT status FROM outbox_event WHERE aggregate_id='${pid}' AND event_type='novashop.payment.payment.succeeded.v1' ORDER BY id DESC LIMIT 1")" = "PUBLISHED" ] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+wait_order_status() {
+  local order_id="$1" want="$2"
+  for ((i=0; i<40; i++)); do
+    [ "$(pg_query order "SELECT status FROM orders WHERE order_id='${order_id}'")" = "$want" ] && return 0
+    sleep 0.5
+  done
+  return 1
+}
+kafka_count_order() {
+  local topic="$1" oid="$2"
+  $DC exec -T kafka kafka-console-consumer.sh --bootstrap-server kafka:9092 \
+    --topic "$topic" --from-beginning --timeout-ms 10000 2>/dev/null \
+    | python3 -c "import sys,json; oid='${oid}'; print(sum(1 for line in sys.stdin if line.strip() and json.loads(line).get('data',{}).get('orderId')==oid))" 2>/dev/null
+}
+# 清理已支付订单：扣减后 reserved=0，仅回补 available；删除 payment/order/outbox/nonce/预占
+cleanup_paid_order() {
+  local order_id="$1"
+  [ -n "$order_id" ] || return 0
+  local pid
+  pid=$(pg_query order "SELECT payment_id FROM orders WHERE order_id='${order_id}'")
+  pg_query inventory "UPDATE stocks s SET available=s.available+i.quantity FROM stock_reservation_items i JOIN stock_reservations r ON r.reservation_id=i.reservation_id WHERE r.order_id='${order_id}' AND s.sku_id=i.sku_id" >/dev/null
+  pg_query inventory "DELETE FROM stock_reservation_items WHERE reservation_id IN (SELECT reservation_id FROM stock_reservations WHERE order_id='${order_id}')" >/dev/null
+  pg_query inventory "DELETE FROM stock_reservations WHERE order_id='${order_id}'" >/dev/null
+  if [ -n "$pid" ]; then
+    pg_query payment "DELETE FROM outbox_event WHERE aggregate_id='${pid}'" >/dev/null
+    pg_query payment "DELETE FROM payments WHERE payment_id='${pid}'" >/dev/null
+  fi
+  pg_query payment "DELETE FROM payment_callback_nonce WHERE channel='MOCK'" >/dev/null
   pg_query order "DELETE FROM outbox_event WHERE aggregate_id='${order_id}'" >/dev/null
   pg_query order "DELETE FROM order_items WHERE order_id='${order_id}'" >/dev/null
   pg_query order "DELETE FROM orders WHERE order_id='${order_id}'" >/dev/null
@@ -655,10 +710,177 @@ TC07_RESTORED=$(pg_query inventory "SELECT available FROM stocks WHERE sku_id='1
 echo ""
 echo "TC-07 结果：PASS=${pass}  FAIL=${fail}（累计，含 TC-01～TC-06）"
 echo "==================================================================="
-echo "TC-08..TC-15: NOT IMPLEMENTED"
+echo "TC-08 支付发起与回调（payment 垂直切片）"
+echo "-------------------------------------------------------------------"
+
+TC08_KEY="order-e2e-${SUFFIX}-000000000003"
+TC08_BODY='{"items":[{"skuId":"10001-1","quantity":2}],"addressId":"90001","couponId":null,"remark":"E2E payment"}'
+TC08_STOCK_BEFORE=$(pg_query inventory "SELECT available FROM stocks WHERE sku_id='10001-1'")
+
+TC08_CREATE=$(curl -s -X POST "$BASE/orders" -H "Authorization: Bearer $ORDER_AT" \
+  -H "Idempotency-Key: $TC08_KEY" -H 'Content-Type: application/json' -d "$TC08_BODY")
+TC08_ORDER_ID=$(json_get "$TC08_CREATE" "d['data']['orderId']")
+[ -n "$TC08_ORDER_ID" ] && ok "TC-08 创建订单成功（STOCK_RESERVED）" || bad "TC-08 创建订单失败：$TC08_CREATE"
+
+# --- 1. 发起支付 ---
+TC08_PAY_CODE=$(curl -s -o /tmp/e2e-tc08-pay.json -w "%{http_code}" -X POST "$BASE/orders/$TC08_ORDER_ID/pay" \
+  -H "Authorization: Bearer $ORDER_AT")
+TC08_PAY=$(cat /tmp/e2e-tc08-pay.json)
+TC08_PAYMENT_ID=$(json_get "$TC08_PAY" "d['data']['paymentId']")
+[ "$TC08_PAY_CODE" = "201" ] && [ -n "$TC08_PAYMENT_ID" ] \
+  && ok "POST /orders/{id}/pay 返回 201 与 paymentId" || bad "发起支付异常：HTTP $TC08_PAY_CODE $TC08_PAY"
+[ "$(json_get "$TC08_PAY" "d['data']['status']")" = "PENDING" ] \
+  && [ "$(json_get "$TC08_PAY" "d['data']['amount']")" = "19900" ] \
+  && ok "PaymentIntentView 状态 PENDING、金额 19900" || bad "支付意图异常：$TC08_PAY"
+TC08_ORDER_PAYING=$(pg_query order "SELECT status||','||payment_id FROM orders WHERE order_id='${TC08_ORDER_ID}'")
+[ "$(echo "$TC08_ORDER_PAYING" | cut -d, -f1)" = "PAYING" ] && [ -n "$(echo "$TC08_ORDER_PAYING" | cut -d, -f2)" ] \
+  && ok "订单已流转 PAYING 并记录 paymentId" || bad "订单支付状态异常：$TC08_ORDER_PAYING"
+
+# --- 2. 回调安全：错误签名 → PAY-6003，且不改变 PENDING ---
+TC08_TS=$(date +%s)
+TC08_BAD_NONCE="tc08-bad-${TC08_TS}-${RANDOM}"
+TC08_BAD_BODY="{\"channelTxnId\":\"txn-tc08-bad\",\"paymentId\":\"$TC08_PAYMENT_ID\",\"amount\":19900,\"currency\":\"CNY\",\"status\":\"SUCCESS\",\"paidAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
+TC08_BAD_CODE=$(curl -s -o /tmp/e2e-tc08-bad.json -w "%{http_code}" -X POST "$BASE/payments/callback/MOCK" \
+  -H "X-Timestamp: $TC08_TS" -H "X-Nonce: $TC08_BAD_NONCE" \
+  -H "X-Signature: 0000000000000000000000000000000000000000000000000000000000000000" \
+  -H 'Content-Type: application/json' -d "$TC08_BAD_BODY")
+TC08_BAD=$(cat /tmp/e2e-tc08-bad.json)
+[ "$TC08_BAD_CODE" = "400" ] && [ "$(json_get "$TC08_BAD" "d['code']")" = "PAY-6003" ] \
+  && ok "错误签名回调被拒（PAY-6003）" || bad "错误签名未拦截：HTTP $TC08_BAD_CODE $TC08_BAD"
+[ "$(pg_query payment "SELECT status FROM payments WHERE payment_id='${TC08_PAYMENT_ID}'")" = "PENDING" ] \
+  && ok "签名失败不改变支付单状态（仍 PENDING）" || bad "签名失败产生副作用"
+
+# --- 3. 回调安全：时间戳超窗 → 400，且不改变 PENDING ---
+TC08_OLD_TS=$(( $(date +%s) - 600 ))
+TC08_OLD_NONCE="tc08-old-${TC08_OLD_TS}-${RANDOM}"
+TC08_OLD_BODY="{\"channelTxnId\":\"txn-tc08-old\",\"paymentId\":\"$TC08_PAYMENT_ID\",\"amount\":19900,\"currency\":\"CNY\",\"status\":\"SUCCESS\",\"paidAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
+TC08_OLD_SIG=$(sign_callback "$TC08_OLD_TS" "$TC08_OLD_NONCE" "$TC08_OLD_BODY")
+TC08_OLD_CODE=$(curl -s -o /tmp/e2e-tc08-old.json -w "%{http_code}" -X POST "$BASE/payments/callback/MOCK" \
+  -H "X-Timestamp: $TC08_OLD_TS" -H "X-Nonce: $TC08_OLD_NONCE" -H "X-Signature: $TC08_OLD_SIG" \
+  -H 'Content-Type: application/json' -d "$TC08_OLD_BODY")
+[ "$TC08_OLD_CODE" = "400" ] \
+  && ok "超窗时间戳回调被拒（400）" || bad "时间戳窗口未拦截：HTTP $TC08_OLD_CODE"
+[ "$(pg_query payment "SELECT status FROM payments WHERE payment_id='${TC08_PAYMENT_ID}'")" = "PENDING" ] \
+  && ok "超窗回调不改变支付单状态" || bad "超窗回调产生副作用"
+
+# --- 4. 正确签名回调 → 200 ---
+TC08_OK_TS=$(date +%s)
+TC08_OK_NONCE="tc08-ok-${TC08_OK_TS}-${RANDOM}"
+TC08_OK_TXN="txn-tc08-${TC08_OK_TS}"
+TC08_OK_BODY="{\"channelTxnId\":\"$TC08_OK_TXN\",\"paymentId\":\"$TC08_PAYMENT_ID\",\"amount\":19900,\"currency\":\"CNY\",\"status\":\"SUCCESS\",\"paidAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
+TC08_OK_SIG=$(sign_callback "$TC08_OK_TS" "$TC08_OK_NONCE" "$TC08_OK_BODY")
+TC08_CB_CODE=$(curl -s -o /tmp/e2e-tc08-cb.json -w "%{http_code}" -X POST "$BASE/payments/callback/MOCK" \
+  -H "X-Timestamp: $TC08_OK_TS" -H "X-Nonce: $TC08_OK_NONCE" -H "X-Signature: $TC08_OK_SIG" \
+  -H 'Content-Type: application/json' -d "$TC08_OK_BODY")
+TC08_CB=$(cat /tmp/e2e-tc08-cb.json)
+[ "$TC08_CB_CODE" = "200" ] && [[ "$TC08_CB" == *'"code":"OK"'* ]] \
+  && ok "正确签名回调返回 200" || bad "回调失败：HTTP $TC08_CB_CODE $TC08_CB"
+
+# --- 5. 异步链路：Outbox 投递 + 订单 PAID ---
+if wait_payment_outbox "$TC08_PAYMENT_ID"; then
+  ok "payment.succeeded Outbox 已投递"
+else
+  bad "payment.succeeded Outbox 未及时投递"
+fi
+if wait_order_status "$TC08_ORDER_ID" "PAID"; then
+  ok "订单已异步流转 PAID（消费 payment.succeeded）"
+else
+  bad "订单未流转 PAID"
+fi
+TC08_PAY_STATUS=$(pg_query payment "SELECT status||','||channel_txn_id FROM payments WHERE payment_id='${TC08_PAYMENT_ID}'")
+[ "$(echo "$TC08_PAY_STATUS" | cut -d, -f1)" = "SUCCEEDED" ] && [ -n "$(echo "$TC08_PAY_STATUS" | cut -d, -f2)" ] \
+  && ok "支付单 SUCCEEDED 并记录渠道交易号" || bad "支付单状态异常：$TC08_PAY_STATUS"
+TC08_ORDER_PAID=$(pg_query order "SELECT status||','||paid_at FROM orders WHERE order_id='${TC08_ORDER_ID}'")
+[ "$(echo "$TC08_ORDER_PAID" | cut -d, -f1)" = "PAID" ] && [ -n "$(echo "$TC08_ORDER_PAID" | cut -d, -f2)" ] \
+  && ok "订单 PAID 且 paid_at 非空" || bad "订单支付状态异常：$TC08_ORDER_PAID"
+
+# --- 6. 库存扣减：reserved 清零，available 不变（扣减仅清预占）---
+TC08_STOCK_AFTER=$(pg_query inventory "SELECT available FROM stocks WHERE sku_id='10001-1'")
+TC08_RESERVED_AFTER=$(pg_query inventory "SELECT reserved FROM stocks WHERE sku_id='10001-1'")
+if [ "$TC08_STOCK_AFTER" = "$((TC08_STOCK_BEFORE - 2))" ] && [ "$TC08_RESERVED_AFTER" = "0" ]; then
+  ok "回调后库存扣减完成：reserved=0，available 已在预占时扣减"
+else
+  bad "库存扣减异常：available=${TC08_STOCK_BEFORE}→${TC08_STOCK_AFTER} reserved=→${TC08_RESERVED_AFTER}"
+fi
+
+# --- 7. Kafka 两个事件可见 + GET 详情含 paidAt ---
+[ "$(kafka_has_order novashop.payment.payment.succeeded.v1 "$TC08_ORDER_ID")" = "True" ] \
+  && ok "Kafka 可见 payment.succeeded 事件" || bad "Kafka 未查到 payment.succeeded"
+[ "$(kafka_has_order novashop.order.order.paid.v1 "$TC08_ORDER_ID")" = "True" ] \
+  && ok "Kafka 可见 order.paid 事件" || bad "Kafka 未查到 order.paid"
+TC08_DETAIL=$(curl -s "$BASE/orders/$TC08_ORDER_ID" -H "Authorization: Bearer $ORDER_AT")
+[ -n "$(json_get "$TC08_DETAIL" "d['data']['paidAt']")" ] \
+  && ok "GET 订单详情含 paidAt" || bad "订单详情缺少 paidAt：$TC08_DETAIL"
+
+# --- 8. GET 支付单真实查询（存在 200 / 不存在 PAY-6002）---
+TC08_GET_OK=$(curl -s "$BASE/payments/$TC08_PAYMENT_ID" -H "Authorization: Bearer $ORDER_AT")
+[ "$(json_get "$TC08_GET_OK" "d['data']['status']")" = "SUCCEEDED" ] \
+  && ok "GET /payments/{id} 返回 SUCCEEDED" || bad "查询支付单异常：$TC08_GET_OK"
+TC08_GET_MISS=$(curl -s "$BASE/payments/0000000000000000000" -H "Authorization: Bearer $ORDER_AT")
+[ "$(json_get "$TC08_GET_MISS" "d['code']")" = "PAY-6002" ] \
+  && ok "不存在支付单返回 PAY-6002" || bad "支付单 404 异常：$TC08_GET_MISS"
+
+cleanup_paid_order "$TC08_ORDER_ID"
+echo ""
+echo "TC-08 结果：PASS=${pass}  FAIL=${fail}（累计，含 TC-01～TC-07）"
+echo "==================================================================="
+echo "TC-09 支付回调幂等"
+echo "-------------------------------------------------------------------"
+
+TC09_KEY="order-e2e-${SUFFIX}-000000000004"
+TC09_BODY='{"items":[{"skuId":"10001-1","quantity":1}],"addressId":"90001","couponId":null,"remark":"E2E idempotency"}'
+TC09_STOCK_BEFORE=$(pg_query inventory "SELECT available FROM stocks WHERE sku_id='10001-1'")
+TC09_CREATE=$(curl -s -X POST "$BASE/orders" -H "Authorization: Bearer $ORDER_AT" \
+  -H "Idempotency-Key: $TC09_KEY" -H 'Content-Type: application/json' -d "$TC09_BODY")
+TC09_ORDER_ID=$(json_get "$TC09_CREATE" "d['data']['orderId']")
+TC09_PAY=$(curl -s -X POST "$BASE/orders/$TC09_ORDER_ID/pay" -H "Authorization: Bearer $ORDER_AT")
+TC09_PAYMENT_ID=$(json_get "$TC09_PAY" "d['data']['paymentId']")
+[ -n "$TC09_PAYMENT_ID" ] && ok "TC-09 创建订单并发起支付" || bad "TC-09 支付发起失败：$TC09_PAY"
+
+TC09_TS=$(date +%s)
+TC09_NONCE="tc09-replay-${TC09_TS}-${RANDOM}"
+TC09_TXN="txn-tc09-${TC09_TS}"
+TC09_CB_BODY="{\"channelTxnId\":\"$TC09_TXN\",\"paymentId\":\"$TC09_PAYMENT_ID\",\"amount\":9950,\"currency\":\"CNY\",\"status\":\"SUCCESS\",\"paidAt\":\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
+TC09_SIG=$(sign_callback "$TC09_TS" "$TC09_NONCE" "$TC09_CB_BODY")
+# 同报文（同 channelTxnId + 同 nonce + 同时间戳）重复回调 3 次
+TC09_ALL_OK=1
+for n in 1 2 3; do
+  TC09_C=$(curl -s -o /tmp/e2e-tc09-cb.json -w "%{http_code}" -X POST "$BASE/payments/callback/MOCK" \
+    -H "X-Timestamp: $TC09_TS" -H "X-Nonce: $TC09_NONCE" -H "X-Signature: $TC09_SIG" \
+    -H 'Content-Type: application/json' -d "$TC09_CB_BODY")
+  TC09_B=$(cat /tmp/e2e-tc09-cb.json)
+  if [ "$TC09_C" != "200" ] || [[ "$TC09_B" != *'"code":"OK"'* ]]; then
+    TC09_ALL_OK=0
+    echo "    第 $n 次回调异常：HTTP $TC09_C $TC09_B"
+  fi
+done
+[ "$TC09_ALL_OK" = "1" ] && ok "同报文重复回调 3 次均返回 200（幂等）" || bad "回调幂等失败"
+
+wait_order_status "$TC09_ORDER_ID" "PAID" >/dev/null
+sleep 1
+TC09_PAY_CNT=$(pg_query payment "SELECT count(*) FROM outbox_event WHERE aggregate_id='${TC09_PAYMENT_ID}' AND event_type='novashop.payment.payment.succeeded.v1'")
+TC09_ORD_CNT=$(pg_query order "SELECT count(*) FROM outbox_event WHERE aggregate_id='${TC09_ORDER_ID}' AND event_type='novashop.order.order.paid.v1'")
+[ "$TC09_PAY_CNT" = "1" ] && [ "$TC09_ORD_CNT" = "1" ] \
+  && ok "幂等回调只产生 1 条 payment.succeeded + 1 条 order.paid 流水" \
+  || bad "流水重复：payment=$TC09_PAY_CNT order=$TC09_ORD_CNT"
+
+TC09_STOCK_AFTER=$(pg_query inventory "SELECT available FROM stocks WHERE sku_id='10001-1'")
+TC09_RESERVED_AFTER=$(pg_query inventory "SELECT reserved FROM stocks WHERE sku_id='10001-1'")
+if [ "$TC09_STOCK_AFTER" = "$((TC09_STOCK_BEFORE - 1))" ] && [ "$TC09_RESERVED_AFTER" = "0" ]; then
+  ok "幂等回调不重复扣减库存：扣减仅一次"
+else
+  bad "库存重复扣减：available=${TC09_STOCK_BEFORE}→${TC09_STOCK_AFTER} reserved=→${TC09_RESERVED_AFTER}"
+fi
+[ "$(kafka_count_order novashop.payment.payment.succeeded.v1 "$TC09_ORDER_ID")" = "1" ] \
+  && ok "Kafka 中 TC-09 仅 1 条 payment.succeeded" || bad "Kafka 出现重复 payment.succeeded"
+
+cleanup_paid_order "$TC09_ORDER_ID"
+echo ""
+echo "TC-09 结果：PASS=${pass}  FAIL=${fail}（累计，含 TC-01～TC-08）"
+echo "==================================================================="
+echo "TC-10..TC-15: NOT IMPLEMENTED"
 cat <<'EOF'
   待各服务垂直切片落地后实现：
-  - payment 回调验签 + 幂等         → TC-08 / TC-09
   - 限流 / 熔断                     → TC-10 / TC-11
   - notification 事件消费           → TC-12
   - OTel 全链路埋点                 → TC-13
@@ -670,5 +892,5 @@ if [ "$fail" -gt 0 ]; then
   echo "RESULT: FAIL"
   exit 40
 fi
-echo "RESULT: PASS (TC-01..TC-07 verified, TC-08..TC-15 not implemented)"
+echo "RESULT: PASS (TC-01..TC-09 verified, TC-10..TC-15 not implemented)"
 exit 0

@@ -15,4 +15,12 @@ public interface StockJpaRepository extends JpaRepository<StockJpaEntity, String
              WHERE s.skuId = :skuId AND s.availableQuantity >= :quantity
             """)
     int reserve(@Param("skuId") String skuId, @Param("quantity") int quantity);
+
+    @Modifying
+    @Query("""
+            UPDATE StockJpaEntity s
+               SET s.reservedQuantity = s.reservedQuantity - :quantity
+             WHERE s.skuId = :skuId AND s.reservedQuantity >= :quantity
+            """)
+    int deduct(@Param("skuId") String skuId, @Param("quantity") int quantity);
 }

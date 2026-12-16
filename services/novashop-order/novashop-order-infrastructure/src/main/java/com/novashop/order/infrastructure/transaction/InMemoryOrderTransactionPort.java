@@ -31,6 +31,18 @@ public class InMemoryOrderTransactionPort implements OrderTransactionPort {
     }
 
     @Override
+    public synchronized Order markPaying(Order order) {
+        return orderRepository.save(order);
+    }
+
+    @Override
+    public synchronized Order markPaid(Order order, OutboxItem outboxEvent) {
+        Order saved = orderRepository.save(order);
+        outboxRepository.save(outboxEvent);
+        return saved;
+    }
+
+    @Override
     public synchronized Order closeForInsufficientStock(Order order, OutboxItem closedEvent) {
         Order saved = orderRepository.save(order);
         outboxRepository.save(closedEvent);

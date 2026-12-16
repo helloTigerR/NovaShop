@@ -4,6 +4,7 @@ import com.novashop.common.web.ErrorCode;
 import com.novashop.common.web.exception.BusinessException;
 import com.novashop.inventory.domain.model.StockReservation;
 import com.novashop.inventory.domain.model.StockReservationConflictException;
+import com.novashop.inventory.domain.model.StockReservationStatus;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -11,6 +12,7 @@ import java.time.Instant;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -81,6 +83,35 @@ class InMemoryStockRepositoryTest {
         assertEquals(1000, repository.findBySkuId("10001-1").orElseThrow().getAvailableQuantity());
         assertEquals(1000, repository.findBySkuId("10001-2").orElseThrow().getAvailableQuantity());
         assertTrue(repository.findReservationByOrderId("order-1").isEmpty());
+    }
+
+    @Test
+    void deductsReservedStockAndIsIdempotentOnReplay() {
+        repository.reserve(reservation("reservation-1", "order-1", "hash-1", List.of(
+                new StockReservation.Item("10001-1", 2),
+                new StockReservation.Item("10001-2", 3))));
+
+        boolean first = repository.deductByOrderId("order-1");
+        boolean replay = repository.deductByOrderId("order-1");
+
+        assertTrue(first);
+        assertTrue(replay);
+        // 扣减只减 reserved，available 保持预占后的值；重复调用不重复扣减。
+        assertEquals(998, repository.findBySkuId("10001-1").orElseThrow().getAvailableQuantity());
+        assertEquals(0, repository.findBySkuId("10001-1").orElseThrow().getReservedQuantity());
+        assertEquals(997, repository.findBySkuId("10001-2").orElseThrow().getAvailableQuantity());
+        assertEquals(0, repository.findBySkuId("10001-2").orElseThrow().getReservedQuantity());
+        assertEquals(StockReservationStatus.DEDUCTED,
+                repository.findReservationByOrderId("order-1").orElseThrow().getStatus());
+    }
+
+    @Test
+    void deductMissingReservationReturnsFalseWithoutSideEffects() {
+        boolean result = repository.deductByOrderId("missing");
+
+        assertFalse(result);
+        assertEquals(1000, repository.findBySkuId("10001-1").orElseThrow().getAvailableQuantity());
+        assertEquals(0, repository.findBySkuId("10001-1").orElseThrow().getReservedQuantity());
     }
 
     private static StockReservation reservation(String reservationId, String orderId, String hash,

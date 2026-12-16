@@ -59,6 +59,20 @@ routes:
       type: roundrobin
       nodes:
         "order:8081": 1
+  # payment 回调为公开端点（HMAC 验签），必须在 catch-all 之前且不挂 JWT；
+  # 其余 payment 端点由 payment 服务自行校验 JWT（与 order/identity 一致）。
+  - uri: /api/v1/payments/callback/*
+    name: payment-callback
+    upstream:
+      type: roundrobin
+      nodes:
+        "payment:8087": 1
+  - uri: /api/v1/payments/*
+    name: payment-service
+    upstream:
+      type: roundrobin
+      nodes:
+        "payment:8087": 1
   - uri: /api/v1/*
     name: bff-web-aggregate
     upstream:

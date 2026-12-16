@@ -10,5 +10,9 @@ public interface OrderTransactionPort {
 
     Order markStockReserved(Order order);
 
+    Order markPaying(Order order);
+
+    Order markPaid(Order order, OutboxItem outboxEvent);
+
     Order closeForInsufficientStock(Order order, OutboxItem closedEvent);
 }

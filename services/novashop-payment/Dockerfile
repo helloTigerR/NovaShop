@@ -4,12 +4,11 @@
 FROM maven:3.9-eclipse-temurin-21 AS build
 WORKDIR /workspace
 
-# 父 POM 聚合 9 个服务模块，缺少任一模块目录会导致 Maven 解析失败，
-# 故拷贝完整 services 上下文（.dockerignore 已排除 target/），
-# 再用 -pl ... -am 只构建目标服务及其依赖模块；m2 缓存跨镜像复用加速。
+# 构建上下文为仓库根：同时提供服务 reactor 与 contracts/proto（grpc-contracts 依赖）。
+# 用 -pl ... -am 只构建目标服务及其依赖模块；m2 缓存跨镜像复用加速。
 COPY . .
 RUN --mount=type=cache,target=/root/.m2 \
-    mvn -pl novashop-payment/novashop-payment-bootstrap -am -DskipTests -B -q clean package
+    mvn -f services/pom.xml -pl novashop-payment/novashop-payment-bootstrap -am -DskipTests -B -q clean package
 
 # 运行阶段
 FROM eclipse-temurin:21-jre-alpine
@@ -19,7 +18,7 @@ LABEL maintainer="novashop"
 RUN addgroup -S app && adduser -S app -G app
 WORKDIR /app
 
-COPY --from=build /workspace/novashop-payment/novashop-payment-bootstrap/target/novashop-payment.jar /app/app.jar
+COPY --from=build /workspace/services/novashop-payment/novashop-payment-bootstrap/target/novashop-payment.jar /app/app.jar
 
 USER app
 
