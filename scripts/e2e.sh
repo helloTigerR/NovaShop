@@ -722,6 +722,16 @@ TC08_CREATE=$(curl -s -X POST "$BASE/orders" -H "Authorization: Bearer $ORDER_AT
 TC08_ORDER_ID=$(json_get "$TC08_CREATE" "d['data']['orderId']")
 [ -n "$TC08_ORDER_ID" ] && ok "TC-08 创建订单成功（STOCK_RESERVED）" || bad "TC-08 创建订单失败：$TC08_CREATE"
 
+# 非归属用户发起支付必须按 AC-1 返回 401，且不得创建支付单或推进订单。
+TC08_OTHER_PAY_CODE=$(curl -s -o /tmp/e2e-tc08-other-pay.json -w "%{http_code}" -X POST \
+  "$BASE/orders/$TC08_ORDER_ID/pay" -H "Authorization: Bearer $NEWAT")
+TC08_OTHER_PAY=$(cat /tmp/e2e-tc08-other-pay.json)
+[ "$TC08_OTHER_PAY_CODE" = "401" ] && [ "$(json_get "$TC08_OTHER_PAY" "d['code']")" = "IDN-2001" ] \
+  && ok "非归属用户发起支付返回 401" || bad "非归属支付鉴权异常：HTTP $TC08_OTHER_PAY_CODE $TC08_OTHER_PAY"
+TC08_OTHER_STATE=$(pg_query order "SELECT status||','||COALESCE(payment_id,'') FROM orders WHERE order_id='${TC08_ORDER_ID}'")
+[ "$TC08_OTHER_STATE" = "STOCK_RESERVED," ] \
+  && ok "非归属支付请求无订单/支付单副作用" || bad "非归属支付产生副作用：$TC08_OTHER_STATE"
+
 # --- 1. 发起支付 ---
 TC08_PAY_CODE=$(curl -s -o /tmp/e2e-tc08-pay.json -w "%{http_code}" -X POST "$BASE/orders/$TC08_ORDER_ID/pay" \
   -H "Authorization: Bearer $ORDER_AT")

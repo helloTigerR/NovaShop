@@ -32,7 +32,7 @@ public class PayOrderHandler {
         Order order = orderRepository.findById(cmd.getOrderId())
                 .orElseThrow(() -> new BusinessException(ErrorCode.ORDER_NOT_FOUND));
         if (!order.getUserId().equals(cmd.getUserId())) {
-            throw new BusinessException(ErrorCode.FORBIDDEN, "无权访问该订单");
+            throw new BusinessException(ErrorCode.UNAUTHORIZED, "无权访问该订单");
         }
         if (order.getStatus() != OrderStatus.STOCK_RESERVED) {
             throw new BusinessException(ErrorCode.ORDER_INVALID_STATE, "订单状态不允许支付");

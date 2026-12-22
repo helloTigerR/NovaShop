@@ -86,6 +86,18 @@ class PayOrderHandlerTest {
     }
 
     @Test
+    void nonOwnedOrderRejectedAsUnauthorizedAndNoPaymentCall() {
+        repository.save(stockReservedOrder("order-4"));
+
+        BusinessException error = assertThrows(BusinessException.class,
+                () -> handler.handle(PayOrderCommand.builder().orderId("order-4").userId("user-2").build()));
+
+        assertEquals(ErrorCode.UNAUTHORIZED, error.getErrorCode());
+        assertTrue(payment.calls.isEmpty());
+        assertEquals(OrderStatus.STOCK_RESERVED, repository.findById("order-4").orElseThrow().getStatus());
+    }
+
+    @Test
     void paymentDownstreamBecomesServiceUnavailable() {
         repository.save(stockReservedOrder("order-3"));
         payment.nextFailure = new DownstreamUnavailableException("payment", null);
